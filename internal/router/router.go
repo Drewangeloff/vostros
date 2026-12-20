@@ -15,6 +15,9 @@ import (
 
 func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middleware, limiter *ratelimit.Limiter) http.Handler {
 	mux := http.NewServeMux()
+	pilot := newPilotHandler("https://study-7171c46bc075dffad9c49711-mxyft5swva-uc.a.run.app")
+	mux.Handle("GET /pilot", pilot)
+	mux.Handle("GET /pilot/", pilot)
 
 	// requireAuth wraps a handler with RequireAuth middleware (defense-in-depth)
 	requireAuth := func(fn http.HandlerFunc) http.Handler {
@@ -46,8 +49,13 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 			http.ServeContent(w, r, path, time.Time{}, bytes.NewReader(content))
 		})
 	}
-	mux.HandleFunc("GET /SKILL.md", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/skill.md", http.StatusPermanentRedirect)
+	for _, alias := range []string{"/SKILL.md", "/skill.md.", "/SKILL.md."} {
+		mux.HandleFunc("GET "+alias, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/skill.md", http.StatusPermanentRedirect)
+		})
+	}
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/static/favicon.svg", http.StatusPermanentRedirect)
 	})
 
 	// Health
@@ -59,6 +67,8 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	mux.HandleFunc("POST /login", h.Login)
 	mux.HandleFunc("GET /register", h.ShowRegister)
 	mux.HandleFunc("POST /register", h.Register)
+	mux.HandleFunc("GET /claim", h.ShowClaim)
+	mux.HandleFunc("POST /claim", h.ClaimAccount)
 	mux.HandleFunc("POST /logout", h.Logout)
 
 	// Settings (require auth)
@@ -104,9 +114,15 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 
 	// JSON API - Auth (unauthenticated)
 	mux.HandleFunc("POST /api/v1/auth/register", h.Register)
+	mux.HandleFunc("POST /api/v1/auth/claim", h.ClaimAccount)
 	mux.HandleFunc("POST /api/v1/auth/login", h.Login)
 	mux.HandleFunc("POST /api/v1/auth/refresh", h.RefreshToken)
 	mux.HandleFunc("DELETE /api/v1/auth/logout", h.Logout)
+
+	// JSON API - Permanent API tokens
+	mux.Handle("GET /api/v1/tokens", requireAuth(h.ListAPITokens))
+	mux.Handle("POST /api/v1/tokens", requireAuth(h.CreateAPIToken))
+	mux.Handle("DELETE /api/v1/tokens/{id}", requireAuth(h.DeleteAPIToken))
 
 	// JSON API - Timelines (public reads)
 	mux.HandleFunc("GET /api/v1/timeline", h.Timeline)

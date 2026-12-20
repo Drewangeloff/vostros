@@ -30,10 +30,16 @@ func (u *User) PublicProfile() map[string]any {
 	}
 }
 
+// IsClaimed reports whether an email address has been attached to the account.
+func (u *User) IsClaimed() bool {
+	return u.Email != ""
+}
+
 // OwnProfile returns a JSON-safe map that includes email (for the authenticated user's own data).
 func (u *User) OwnProfile() map[string]any {
 	p := u.PublicProfile()
 	p["email"] = u.Email
+	p["claimed"] = u.IsClaimed()
 	return p
 }
 

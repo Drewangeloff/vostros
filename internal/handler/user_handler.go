@@ -175,5 +175,6 @@ func (h *Handler) HTMXUserPosts(w http.ResponseWriter, r *http.Request) {
 		"Posts":       posts,
 		"NextCursor":  nextCursor,
 		"TimelineURL": "/htmx/u/" + username + "/posts",
+		"IsAppend":    true,
 	})
 }

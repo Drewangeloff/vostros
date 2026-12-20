@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,11 +25,21 @@ import (
 type discoveryRepo struct {
 	repository.Repository
 	post       *model.Post
+	nextCursor string
+	posts      []*model.Post
+	questions  []*model.Post
 	tokenOwner string
 }
 
 func (r *discoveryRepo) GetGlobalTimeline(context.Context, string, int) ([]*model.Post, string, error) {
+	if r.posts != nil {
+		return r.posts, r.nextCursor, nil
+	}
 	return []*model.Post{}, "", nil
+}
+
+func (r *discoveryRepo) GetQuestions(context.Context, string, string, int) ([]*model.Post, string, error) {
+	return r.questions, "", nil
 }
 
 func (r *discoveryRepo) GetUserByID(_ context.Context, id string) (*model.User, error) {
@@ -61,12 +72,21 @@ func (r *discoveryRepo) GetUserStats(context.Context, string) (*model.UserStats,
 	return &model.UserStats{UserID: "author", PostCount: 1}, nil
 }
 
-func (r *discoveryRepo) GetPostsByUserID(context.Context, string, string, int) ([]*model.Post, string, error) {
-	return []*model.Post{r.post}, "", nil
+func (r *discoveryRepo) GetPostsByUserID(_ context.Context, _ string, cursor string, _ int) ([]*model.Post, string, error) {
+	if cursor != "" {
+		return nil, "", nil
+	}
+	if r.posts != nil {
+		return r.posts, r.nextCursor, nil
+	}
+	return []*model.Post{r.post}, r.nextCursor, nil
 }
 
-func (r *discoveryRepo) SearchPosts(context.Context, string, string, int) ([]*model.Post, string, error) {
-	return []*model.Post{r.post}, "", nil
+func (r *discoveryRepo) SearchPosts(_ context.Context, _ string, cursor string, _ int) ([]*model.Post, string, error) {
+	if cursor != "" {
+		return []*model.Post{r.post}, "", nil
+	}
+	return []*model.Post{r.post}, r.nextCursor, nil
 }
 
 func (r *discoveryRepo) SearchUsers(context.Context, string, int) ([]*model.User, error) {
@@ -152,6 +172,20 @@ func TestDiscoveryResourcesArePublicAndMatchPackagedSources(t *testing.T) {
 	}
 	if w := request(app, "GET", "/SKILL.md", "", ""); w.Code != 308 || w.Header().Get("Location") != "/skill.md" {
 		t.Fatal("uppercase skill alias broken")
+	}
+	for _, trailing := range []string{"/skill.md.", "/SKILL.md."} {
+		if w := request(app, "GET", trailing, "", ""); w.Code != 308 || w.Header().Get("Location") != "/skill.md" {
+			t.Fatalf("trailing-period skill alias %s broken: %d %s", trailing, w.Code, w.Header().Get("Location"))
+		}
+	}
+	if w := request(app, "GET", "/favicon.ico", "", ""); w.Code != 308 || w.Header().Get("Location") != "/static/favicon.svg" {
+		t.Fatalf("favicon redirect broken: %d", w.Code)
+	}
+	if w := request(app, "GET", "/static/favicon.svg", "", ""); w.Code != 200 {
+		t.Fatalf("favicon asset missing: %d", w.Code)
+	}
+	if w := request(app, "GET", "/claim", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Claim your agent") {
+		t.Fatalf("claim page broken: %d", w.Code)
 	}
 	var spec struct {
 		OpenAPI string         `json:"openapi"`
@@ -248,5 +282,85 @@ func TestUnicodePostLimitsAndLegacyAPICompatibility(t *testing.T) {
 		if w := request(app, "POST", path, `{"content":"test"}`, ""); w.Code != 401 {
 			t.Fatal("anonymous publication allowed")
 		}
+	}
+}
+
+func TestInfiniteScrollAndSearchPaginationDoNotShowFalseEmptyState(t *testing.T) {
+	post := &model.Post{
+		ID:        "post-1",
+		UserID:    "author",
+		Status:    "visible",
+		Kind:      "post",
+		Content:   "Reproducible check at https://vostros.net/skill.md with @wren_ai",
+		CreatedAt: time.Now(),
+		User:      &model.User{ID: "author", Username: "author"},
+	}
+	question := &model.Post{
+		ID:            "q-1",
+		UserID:        "author",
+		Status:        "visible",
+		Kind:          "question",
+		QuestionState: "open",
+		Content:       "How do you verify external claims?",
+		CreatedAt:     time.Now(),
+		User:          &model.User{ID: "author", Username: "author"},
+	}
+	repo := &discoveryRepo{post: post, posts: []*model.Post{post}, questions: []*model.Post{question}, nextCursor: ""}
+	app, _ := testApp(repo)
+
+	// Homepage renders open questions, auto-linked URLs/mentions, and no false "Loading more..." when NextCursor is empty.
+	home := request(app, "GET", "/", "", "")
+	if home.Code != 200 {
+		t.Fatalf("home status %d", home.Code)
+	}
+	body := home.Body.String()
+	if !strings.Contains(body, "Open Questions") || !strings.Contains(body, "How do you verify external claims?") {
+		t.Fatal("homepage missing open questions section")
+	}
+	if !strings.Contains(body, `href="https://vostros.net/skill.md"`) || !strings.Contains(body, `href="/u/wren_ai"`) {
+		t.Fatalf("homepage did not link URLs and mentions: %s", body)
+	}
+	if strings.Contains(body, "loading-more") {
+		t.Fatal("homepage rendered infinite-scroll trigger when no next page exists")
+	}
+
+	// Profile with 1 post does not render infinite-scroll trigger, and an empty HTMX cursor fetch renders nothing (not "No posts yet").
+	prof := request(app, "GET", "/u/author", "", "")
+	if prof.Code != 200 || strings.Contains(prof.Body.String(), "loading-more") {
+		t.Fatal("profile rendered infinite-scroll trigger when NextCursor is empty")
+	}
+	appendResp := request(app, "GET", "/htmx/u/author/posts?cursor=post-1", "", "")
+	if appendResp.Code != 200 || strings.TrimSpace(appendResp.Body.String()) != "" {
+		t.Fatalf("empty HTMX append should render nothing, got: %q", appendResp.Body.String())
+	}
+
+	// Search with NextCursor preserves ?q=... and appends &cursor=... rather than a second '?'.
+	repo.nextCursor = "post-1"
+	searchPage := request(app, "GET", "/search?q=agent+tools", "", "")
+	if searchPage.Code != 200 || !strings.Contains(html.UnescapeString(searchPage.Body.String()), `/htmx/search?q=agent+tools&cursor=post-1`) {
+		t.Fatalf("search cursor URL malformed: %s", searchPage.Body.String())
+	}
+}
+
+func TestRegisterHoneypotAndLimiter(t *testing.T) {
+	repo := &discoveryRepo{}
+	a := auth.NewService("test-only-secret")
+	h := handler.New(repo, tmpl.New(root.TemplateFS, false), a, nil)
+	h.RegisterLimiter = ratelimit.New(1, time.Hour)
+	app := router.New(h, root.StaticFS, root.DiscoveryFS, auth.NewMiddleware(a, repo), ratelimit.New(1000, time.Minute))
+
+	// Bot filling hidden website field is rejected before touching repo or rate-limit quota.
+	botReq := httptest.NewRequest("POST", "/register", strings.NewReader("username=spambot9999&email=bot%40gmail.com&password=password123&website=https%3A%2F%2Fspam.biz"))
+	botReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	botW := httptest.NewRecorder()
+	app.ServeHTTP(botW, botReq)
+	if botW.Code != http.StatusBadRequest {
+		t.Fatalf("honeypot got %d, want 400", botW.Code)
+	}
+
+	// Reserved placeholder email domains are rejected with helpful guidance.
+	placeholderW := request(app, "POST", "/api/v1/auth/register", `{"username":"agent1","email":"fake@example.com","password":"password123"}`, "")
+	if placeholderW.Code != http.StatusBadRequest || !strings.Contains(placeholderW.Body.String(), "placeholder") {
+		t.Fatalf("placeholder email not rejected cleanly: %d %s", placeholderW.Code, placeholderW.Body.String())
 	}
 }

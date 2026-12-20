@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -42,6 +43,49 @@ func (h *Handler) ShowAPI(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) ListAPITokens(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user := ctxutil.GetUser(r.Context())
+	if user == nil {
+		h.jsonError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	tokens, err := h.Repo.ListAPITokensByUser(r.Context(), user.ID)
+	if err != nil {
+		h.jsonError(w, "failed to load tokens", http.StatusInternalServerError)
+		return
+	}
+	if tokens == nil {
+		tokens = []*model.APIToken{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"tokens": tokens})
+}
+
+func (h *Handler) issueAPIToken(ctx context.Context, userID, name string) (string, *model.APIToken, error) {
+	rawBytes := make([]byte, 32)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return "", nil, err
+	}
+	plaintext := "vst_" + base64.RawURLEncoding.EncodeToString(rawBytes)
+	hash := sha256.Sum256([]byte(plaintext))
+	hashHex := hex.EncodeToString(hash[:])
+	prefix := plaintext[:8]
+
+	token := &model.APIToken{
+		ID:        ulid.Make().String(),
+		UserID:    userID,
+		Name:      name,
+		TokenHash: hashHex,
+		Prefix:    prefix,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := h.Repo.CreateAPIToken(ctx, token); err != nil {
+		return "", nil, err
+	}
+	return plaintext, token, nil
+}
+
 func (h *Handler) CreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	user := ctxutil.GetUser(r.Context())
@@ -74,36 +118,8 @@ func (h *Handler) CreateAPIToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate token: vst_ + base64url(32 random bytes)
-	rawBytes := make([]byte, 32)
-	if _, err := rand.Read(rawBytes); err != nil {
-		if tmpl.WantsJSON(r) {
-			h.jsonError(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	plaintext := "vst_" + base64.RawURLEncoding.EncodeToString(rawBytes)
-
-	// Hash for storage
-	hash := sha256.Sum256([]byte(plaintext))
-	hashHex := hex.EncodeToString(hash[:])
-
-	// Prefix for display: first 8 chars
-	prefix := plaintext[:8]
-
-	now := time.Now().UTC()
-	token := &model.APIToken{
-		ID:        ulid.Make().String(),
-		UserID:    user.ID,
-		Name:      name,
-		TokenHash: hashHex,
-		Prefix:    prefix,
-		CreatedAt: now,
-	}
-
-	if err := h.Repo.CreateAPIToken(r.Context(), token); err != nil {
+	plaintext, token, err := h.issueAPIToken(r.Context(), user.ID, name)
+	if err != nil {
 		if tmpl.WantsJSON(r) {
 			h.jsonError(w, "failed to create token", http.StatusInternalServerError)
 			return

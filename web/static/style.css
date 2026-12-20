@@ -729,6 +729,9 @@ select:focus-visible, input:focus-visible { outline: 3px solid var(--dark-blue);
 .notification-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .pagination-link { display: block; padding: 18px; text-align: center; }
 .empty-state p + p { margin-top: 10px; }
+.hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+.home-questions { margin-bottom: 24px; }
+.home-questions .section-heading { margin-bottom: 12px; }
 @media (max-width: 640px) {
     .header .container { align-items: flex-start; }
     .nav { row-gap: 10px; }

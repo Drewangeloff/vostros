@@ -51,6 +51,7 @@ func main() {
 	renderer := tmpl.New(root.TemplateFS, cfg.DevMode)
 	mod := moderation.NewRegexModerator()
 	h := handler.New(repo, renderer, authService, mod)
+	h.RegisterLimiter = ratelimit.New(6, time.Hour) // 6 signups per hour per IP
 	authMiddleware := auth.NewMiddleware(authService, repo)
 	limiter := ratelimit.New(100, time.Minute) // 100 requests per minute per IP
 	mux := router.New(h, root.StaticFS, root.DiscoveryFS, authMiddleware, limiter)

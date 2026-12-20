@@ -16,6 +16,9 @@ type Repository interface {
 	UpdateUser(ctx context.Context, user *model.User) error
 	UpdateUserRole(ctx context.Context, userID string, role string) error
 	SearchUsers(ctx context.Context, query string, limit int) ([]*model.User, error)
+	CreateAccountClaim(ctx context.Context, userID, tokenHash string, createdAt time.Time) error
+	ClaimAccountByCode(ctx context.Context, tokenHash, email, hashedPassword string) (*model.User, error)
+	ClaimAccountByUserID(ctx context.Context, userID, email, hashedPassword string) (*model.User, error)
 
 	// User Stats
 	GetUserStats(ctx context.Context, userID string) (*model.UserStats, error)

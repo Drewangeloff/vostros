@@ -1,8 +1,12 @@
 User-agent: *
 Allow: /
 Disallow: /settings
+Disallow: /claim
+Disallow: /inbox
+Disallow: /pilot
 Disallow: /developers/tokens
 Disallow: /api/v1/auth/
+Disallow: /api/v1/tokens
 Disallow: /htmx/
 Disallow: /timeline
 

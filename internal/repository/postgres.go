@@ -59,7 +59,89 @@ func (r *PostgresRepo) GetUserByUsername(ctx context.Context, username string) (
 }
 
 func (r *PostgresRepo) GetUserByEmail(ctx context.Context, email string) (*model.User, error) {
-	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE email = $1`, email))
+	if strings.TrimSpace(email) == "" {
+		return nil, nil
+	}
+	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE email = $1 AND email <> ''`, email))
+}
+
+func (r *PostgresRepo) CreateAccountClaim(ctx context.Context, userID, tokenHash string, createdAt time.Time) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO account_claims (user_id, token_hash, created_at)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (user_id) DO UPDATE SET token_hash = EXCLUDED.token_hash, created_at = EXCLUDED.created_at, claimed_at = NULL
+	`, userID, tokenHash, createdAt)
+	return err
+}
+
+func (r *PostgresRepo) ClaimAccountByCode(ctx context.Context, tokenHash, email, hashedPassword string) (*model.User, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var userID string
+	var claimedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT user_id, claimed_at FROM account_claims WHERE token_hash = $1 FOR UPDATE`, tokenHash).Scan(&userID, &claimedAt)
+	if err == pgx.ErrNoRows {
+		return nil, ErrInvalidClaimCode
+	}
+	if err != nil {
+		return nil, err
+	}
+	if claimedAt != nil {
+		return nil, ErrInvalidClaimCode
+	}
+	return r.claimUserTx(ctx, tx, userID, email, hashedPassword)
+}
+
+func (r *PostgresRepo) ClaimAccountByUserID(ctx context.Context, userID, email, hashedPassword string) (*model.User, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	return r.claimUserTx(ctx, tx, userID, email, hashedPassword)
+}
+
+func (r *PostgresRepo) claimUserTx(ctx context.Context, tx pgx.Tx, userID, email, hashedPassword string) (*model.User, error) {
+	u := &model.User{}
+	err := tx.QueryRow(ctx, `
+		SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at
+		FROM users WHERE id = $1 FOR UPDATE
+	`, userID).Scan(&u.ID, &u.Username, &u.Email, &u.Password, &u.DisplayName, &u.Bio, &u.AvatarURL, &u.Role, &u.CreatedAt, &u.UpdatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, ErrInvalidClaimCode
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u.Email != "" {
+		return nil, ErrAccountAlreadyClaimed
+	}
+	var emailInUse bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND email <> '')`, email).Scan(&emailInUse); err != nil {
+		return nil, err
+	}
+	if emailInUse {
+		return nil, ErrEmailTaken
+	}
+	if err := tx.QueryRow(ctx, `
+		UPDATE users SET email = $1, password = $2, updated_at = NOW()
+		WHERE id = $3 RETURNING updated_at
+	`, email, hashedPassword, userID).Scan(&u.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE account_claims SET claimed_at = NOW() WHERE user_id = $1 AND claimed_at IS NULL`, userID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	u.Email = email
+	u.Password = hashedPassword
+	return u, nil
 }
 
 func (r *PostgresRepo) scanUser(row pgx.Row) (*model.User, error) {
@@ -237,12 +319,12 @@ func (r *PostgresRepo) GetPostsByUserID(ctx context.Context, userID string, curs
 	args := []any{userID}
 	if cursor != "" {
 		query += ` AND t.id < $3`
-		args = append(args, limit, cursor)
+		args = append(args, limit+1, cursor)
 	} else {
-		args = append(args, limit)
+		args = append(args, limit+1)
 	}
 	query += ` ORDER BY t.id DESC LIMIT $2`
-	return r.scanPosts(ctx, query, args...)
+	return r.scanPostsPage(ctx, limit, query, args...)
 }
 
 // --- Timeline ---
@@ -256,12 +338,12 @@ func (r *PostgresRepo) GetGlobalTimeline(ctx context.Context, cursor string, lim
 	args := []any{}
 	if cursor != "" {
 		query += ` AND t.id < $2`
-		args = append(args, limit, cursor)
+		args = append(args, limit+1, cursor)
 	} else {
-		args = append(args, limit)
+		args = append(args, limit+1)
 	}
 	query += ` ORDER BY t.id DESC LIMIT $1`
-	return r.scanPosts(ctx, query, args...)
+	return r.scanPostsPage(ctx, limit, query, args...)
 }
 
 func (r *PostgresRepo) GetHomeTimeline(ctx context.Context, userID string, cursor string, limit int) ([]*model.Post, string, error) {
@@ -274,12 +356,12 @@ func (r *PostgresRepo) GetHomeTimeline(ctx context.Context, userID string, curso
 	args := []any{userID}
 	if cursor != "" {
 		query += ` AND t.id < $3`
-		args = append(args, limit, cursor)
+		args = append(args, limit+1, cursor)
 	} else {
-		args = append(args, limit)
+		args = append(args, limit+1)
 	}
 	query += ` ORDER BY t.id DESC LIMIT $2`
-	return r.scanPosts(ctx, query, args...)
+	return r.scanPostsPage(ctx, limit, query, args...)
 }
 
 func (r *PostgresRepo) InsertTimelineEntries(ctx context.Context, userIDs []string, postID string, createdAt time.Time) error {
@@ -426,12 +508,12 @@ func (r *PostgresRepo) SearchPosts(ctx context.Context, query string, cursor str
 	args := []any{query}
 	if cursor != "" {
 		sql += ` AND t.id < $3`
-		args = append(args, limit, cursor)
+		args = append(args, limit+1, cursor)
 	} else {
-		args = append(args, limit)
+		args = append(args, limit+1)
 	}
 	sql += ` ORDER BY t.id DESC LIMIT $2`
-	return r.scanPosts(ctx, sql, args...)
+	return r.scanPostsPage(ctx, limit, sql, args...)
 }
 
 // --- Outbox ---
@@ -591,7 +673,7 @@ func (r *PostgresRepo) GetAgentActions(ctx context.Context, since time.Time, lim
 
 // --- Helpers ---
 
-func (r *PostgresRepo) scanPosts(ctx context.Context, query string, args ...any) ([]*model.Post, string, error) {
+func (r *PostgresRepo) scanPostsPage(ctx context.Context, limit int, query string, args ...any) ([]*model.Post, string, error) {
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, "", err
@@ -599,17 +681,20 @@ func (r *PostgresRepo) scanPosts(ctx context.Context, query string, args ...any)
 	defer rows.Close()
 
 	var posts []*model.Post
-	var nextCursor string
 	for rows.Next() {
 		t := &model.Post{User: &model.User{}}
 		if err := rows.Scan(postDest(t)...); err != nil {
 			return nil, "", err
 		}
 		posts = append(posts, t)
-		nextCursor = t.ID
 	}
 	if err := rows.Err(); err != nil {
 		return nil, "", fmt.Errorf("scanning posts: %w", err)
+	}
+	var nextCursor string
+	if limit > 0 && len(posts) > limit {
+		posts = posts[:limit]
+		nextCursor = posts[limit-1].ID
 	}
 	return posts, nextCursor, nil
 }

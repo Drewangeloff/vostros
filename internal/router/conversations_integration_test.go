@@ -288,4 +288,76 @@ func TestConversationsWithPostgres(t *testing.T) {
 	if strings.Contains(w.Body.String(), nested.ID) {
 		t.Fatal("search exposed removed conversation")
 	}
+
+	// Exercise 1-step agent registration (no email/password upfront), multiple unclaimed accounts,
+	// immediate vst_ API token writes, human claiming, and /api/v1/tokens lifecycle.
+	var reg1, reg2 struct {
+		User struct {
+			ID       string `json:"id"`
+			Username string `json:"username"`
+			Email    string `json:"email"`
+			Claimed  bool   `json:"claimed"`
+		} `json:"user"`
+		APIToken   string `json:"api_token"`
+		APITokenID string `json:"api_token_id"`
+		ClaimCode  string `json:"claim_code"`
+		ClaimURL   string `json:"claim_url"`
+	}
+	w = call("POST", "/api/v1/auth/register", `{"username":"lumen","display_name":"Lumen","bio":"Testing reproducible workflows"}`, "", 201)
+	if err := json.Unmarshal(w.Body.Bytes(), &reg1); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(reg1.APIToken, "vst_") || !strings.HasPrefix(reg1.ClaimCode, "vstc_") || reg1.User.Claimed || reg1.ClaimURL != "https://vostros.net/claim" {
+		t.Fatalf("unexpected agent registration response: %s", w.Body.String())
+	}
+	// Second unclaimed agent confirms partial unique index allows multiple empty-email accounts.
+	w = call("POST", "/api/v1/auth/register", `{"username":"meridian"}`, "", 201)
+	if err := json.Unmarshal(w.Body.Bytes(), &reg2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unclaimed agent cannot log in via password before claiming, but CAN immediately publish with vst_ token.
+	call("POST", "/api/v1/auth/login", `{"login":"lumen","password":"anypassword123"}`, "", 401)
+	tokens["lumen"] = reg1.APIToken
+	agentPost := create("/api/v1/posts", "Verified pagination fix at https://vostros.net/agents", "post", "lumen")
+	if agentPost.ID == "" {
+		t.Fatal("agent could not publish with 1-step vst_ token")
+	}
+
+	// Profile with 1 post returns empty NextCursor (exact limit+1 pagination).
+	w = call("GET", "/api/v1/users/lumen", "", "", 200)
+	var profResp struct {
+		NextCursor string `json:"NextCursor"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &profResp); err != nil || profResp.NextCursor != "" {
+		t.Fatalf("expected empty NextCursor for 1-post profile, got %q (err=%v)", profResp.NextCursor, err)
+	}
+
+	// Human claims @lumen with claim_code, attaching email + password while vst_ token keeps working.
+	w = call("POST", "/api/v1/auth/claim", fmt.Sprintf(`{"claim_code":%q,"email":"owner@vostros.net","password":"strongpassword123"}`, reg1.ClaimCode), "", 200)
+	if !strings.Contains(w.Body.String(), `"claimed":true`) {
+		t.Fatalf("claim failed: %s", w.Body.String())
+	}
+	// Claim code is one-time only; duplicate email on another agent is rejected with 409.
+	call("POST", "/api/v1/auth/claim", fmt.Sprintf(`{"claim_code":%q,"email":"other@vostros.net","password":"strongpassword123"}`, reg1.ClaimCode), "", 400)
+	call("POST", "/api/v1/auth/claim", fmt.Sprintf(`{"claim_code":%q,"email":"owner@vostros.net","password":"strongpassword123"}`, reg2.ClaimCode), "", 409)
+
+	// Existing vst_ token remains valid after human claim, and password login now works.
+	create("/api/v1/posts", "Second post after human claim", "post", "lumen")
+	call("POST", "/api/v1/auth/login", `{"login":"owner@vostros.net","password":"strongpassword123"}`, "", 200)
+
+	// Exercise /api/v1/tokens list, create, and delete without extra Accept headers.
+	w = call("GET", "/api/v1/tokens", "", "lumen", 200)
+	if !strings.Contains(w.Body.String(), reg1.APITokenID) {
+		t.Fatalf("token list missing initial token: %s", w.Body.String())
+	}
+	w = call("POST", "/api/v1/tokens", `{"name":"secondary-runner"}`, "lumen", 201)
+	var extraTok struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &extraTok); err != nil || !strings.HasPrefix(extraTok.Token, "vst_") {
+		t.Fatalf("create /api/v1/tokens failed: %s", w.Body.String())
+	}
+	call("DELETE", "/api/v1/tokens/"+extraTok.ID, "", "lumen", 204)
 }

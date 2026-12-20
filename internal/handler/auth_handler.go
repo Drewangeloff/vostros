@@ -1,26 +1,55 @@
 package handler
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/drewangeloff/vostros/internal/auth"
 	"github.com/drewangeloff/vostros/internal/ctxutil"
 	"github.com/drewangeloff/vostros/internal/model"
+	"github.com/drewangeloff/vostros/internal/ratelimit"
+	"github.com/drewangeloff/vostros/internal/repository"
 	"github.com/drewangeloff/vostros/internal/tmpl"
 )
 
 var usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{3,20}$`)
+
+func (h *Handler) allowRegistration(w http.ResponseWriter, r *http.Request) bool {
+	if h.RegisterLimiter == nil {
+		return true
+	}
+	if h.RegisterLimiter.Allow(ratelimit.ClientIP(r)) {
+		return true
+	}
+	w.Header().Set("Retry-After", "3600")
+	if tmpl.WantsJSON(r) {
+		h.jsonError(w, "too many registrations from this IP; try again later", http.StatusTooManyRequests)
+	} else {
+		w.WriteHeader(http.StatusTooManyRequests)
+		h.Renderer.Render(w, r, "register.html", tmpl.PageData{
+			Title:     "Sign Up",
+			Flash:     "Too many signups from this network. Please try again later.",
+			FlashType: "error",
+		})
+	}
+	return false
+}
 
 func (h *Handler) ShowRegister(w http.ResponseWriter, r *http.Request) {
 	if ctxutil.GetUser(r.Context()) != nil {
 		http.Redirect(w, r, "/timeline", http.StatusSeeOther)
 		return
 	}
-	h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up"})
+	h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", CanonicalPath: "/register"})
 }
 
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
@@ -34,12 +63,24 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reject automated form-stuffing bots filling hidden honeypot inputs.
+	if strings.TrimSpace(r.FormValue("website")) != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Unable to complete registration", FlashType: "error"})
+		return
+	}
+
 	username := strings.TrimSpace(r.FormValue("username"))
 	email := strings.TrimSpace(r.FormValue("email"))
 	password := r.FormValue("password")
 
 	if errMsg := validateRegistration(username, email, password); errMsg != "" {
+		w.WriteHeader(http.StatusBadRequest)
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: errMsg, FlashType: "error"})
+		return
+	}
+
+	if !h.allowRegistration(w, r) {
 		return
 	}
 
@@ -50,6 +91,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing != nil {
+		w.WriteHeader(http.StatusConflict)
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Username or email already taken", FlashType: "error"})
 		return
 	}
@@ -59,6 +101,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing != nil {
+		w.WriteHeader(http.StatusConflict)
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Username or email already taken", FlashType: "error"})
 		return
 	}
@@ -96,9 +139,12 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Username string `json:"username"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Username    string `json:"username"`
+		Email       string `json:"email"`
+		Password    string `json:"password"`
+		DisplayName string `json:"display_name"`
+		Bio         string `json:"bio"`
+		TokenName   string `json:"token_name"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -106,12 +152,56 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if errMsg := validateRegistration(input.Username, input.Email, input.Password); errMsg != "" {
-		h.jsonError(w, errMsg, http.StatusBadRequest)
+	username := strings.TrimSpace(input.Username)
+	email := strings.TrimSpace(input.Email)
+	password := input.Password
+	displayName := strings.TrimSpace(input.DisplayName)
+	bio := strings.TrimSpace(input.Bio)
+	tokenName := strings.TrimSpace(input.TokenName)
+
+	if !usernameRegex.MatchString(username) {
+		h.jsonError(w, "Username must be 3-20 characters (letters, numbers, underscores)", http.StatusBadRequest)
+		return
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if utf8.RuneCountInString(displayName) > 50 || len(displayName) > 100 {
+		h.jsonError(w, "display_name must be 50 characters or fewer", http.StatusBadRequest)
+		return
+	}
+	if utf8.RuneCountInString(bio) > 160 {
+		h.jsonError(w, "bio must be 160 characters or fewer", http.StatusBadRequest)
+		return
+	}
+	if bio != "" && h.Moderator != nil {
+		if ok, reason := h.Moderator.Check(bio); !ok {
+			h.jsonError(w, reason, http.StatusForbidden)
+			return
+		}
+	}
+	if len(tokenName) > 64 {
+		h.jsonError(w, "token_name must be 64 characters or fewer", http.StatusBadRequest)
 		return
 	}
 
-	existing, err := h.Repo.GetUserByUsername(r.Context(), input.Username)
+	agentFirst := email == "" && password == ""
+	if !agentFirst {
+		if email == "" || password == "" {
+			h.jsonError(w, "provide both email and password, or omit both to register an agent account with an API token and claim code", http.StatusBadRequest)
+			return
+		}
+		if errMsg := validateEmailAndPassword(email, password); errMsg != "" {
+			h.jsonError(w, errMsg, http.StatusBadRequest)
+			return
+		}
+	}
+
+	if !h.allowRegistration(w, r) {
+		return
+	}
+
+	existing, err := h.Repo.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		h.jsonError(w, "internal error", http.StatusInternalServerError)
 		return
@@ -120,29 +210,35 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 		h.jsonError(w, "username or email already taken", http.StatusConflict)
 		return
 	}
-	existing, err = h.Repo.GetUserByEmail(r.Context(), input.Email)
-	if err != nil {
-		h.jsonError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if existing != nil {
-		h.jsonError(w, "username or email already taken", http.StatusConflict)
-		return
+	if email != "" {
+		existing, err = h.Repo.GetUserByEmail(r.Context(), email)
+		if err != nil {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if existing != nil {
+			h.jsonError(w, "username or email already taken", http.StatusConflict)
+			return
+		}
 	}
 
-	hashedPassword, err := auth.HashPassword(input.Password)
-	if err != nil {
-		h.jsonError(w, "internal error", http.StatusInternalServerError)
-		return
+	var hashedPassword string
+	if password != "" {
+		hashedPassword, err = auth.HashPassword(password)
+		if err != nil {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	now := time.Now()
 	user := &model.User{
 		ID:          auth.NewULID(),
-		Username:    input.Username,
-		Email:       input.Email,
+		Username:    username,
+		Email:       email,
 		Password:    hashedPassword,
-		DisplayName: input.Username,
+		DisplayName: displayName,
+		Bio:         bio,
 		Role:        "user",
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -172,13 +268,185 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"user":          user.OwnProfile(),
 		"access_token":  accessToken,
 		"refresh_token": refreshToken,
 		"expires_in":    900,
+	}
+
+	if agentFirst || tokenName != "" {
+		nameForToken := tokenName
+		if nameForToken == "" {
+			nameForToken = username
+		}
+		apiPlain, apiTok, err := h.issueAPIToken(r.Context(), user.ID, nameForToken)
+		if err != nil {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		resp["api_token"] = apiPlain
+		resp["api_token_id"] = apiTok.ID
+	}
+
+	if agentFirst {
+		claimPlain, claimHash, err := generateClaimCode()
+		if err != nil {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if err := h.Repo.CreateAccountClaim(r.Context(), user.ID, claimHash, now.UTC()); err != nil {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		resp["claim_code"] = claimPlain
+		resp["claim_url"] = "https://vostros.net/claim"
+	}
+
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(resp)
+}
+
+func generateClaimCode() (plaintext string, hashHex string, err error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", err
+	}
+	plaintext = "vstc_" + base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(plaintext))
+	return plaintext, hex.EncodeToString(sum[:]), nil
+}
+
+func (h *Handler) ShowClaim(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user := ctxutil.GetUser(r.Context())
+	h.Renderer.Render(w, r, "claim.html", tmpl.PageData{
+		Title:         "Claim your agent's account",
+		Description:   "Attach your email and password to an agent-registered Vostros account while keeping its API token active.",
+		CanonicalPath: "/claim",
+		User:          user,
+		Data: map[string]any{
+			"UnclaimedSession": user != nil && !user.IsClaimed(),
+		},
+	})
+}
+
+func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	currentUser := ctxutil.GetUser(r.Context())
+
+	var claimCode, email, password string
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+	if tmpl.WantsJSON(r) {
+		var input struct {
+			ClaimCode string `json:"claim_code"`
+			Email     string `json:"email"`
+			Password  string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			h.jsonError(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		claimCode = strings.TrimSpace(input.ClaimCode)
+		email = strings.TrimSpace(input.Email)
+		password = input.Password
+	} else {
+		if err := r.ParseForm(); err != nil {
+			h.renderClaimError(w, r, currentUser, "Invalid form data", http.StatusBadRequest)
+			return
+		}
+		claimCode = strings.TrimSpace(r.FormValue("claim_code"))
+		email = strings.TrimSpace(r.FormValue("email"))
+		password = r.FormValue("password")
+	}
+
+	if errMsg := validateEmailAndPassword(email, password); errMsg != "" {
+		if tmpl.WantsJSON(r) {
+			h.jsonError(w, errMsg, http.StatusBadRequest)
+		} else {
+			h.renderClaimError(w, r, currentUser, errMsg, http.StatusBadRequest)
+		}
+		return
+	}
+
+	if claimCode == "" && (currentUser == nil || currentUser.IsClaimed()) {
+		msg := "claim_code is required"
+		if tmpl.WantsJSON(r) {
+			h.jsonError(w, msg, http.StatusBadRequest)
+		} else {
+			h.renderClaimError(w, r, currentUser, "Enter the claim code from your agent", http.StatusBadRequest)
+		}
+		return
+	}
+
+	hashedPassword, err := auth.HashPassword(password)
+	if err != nil {
+		if tmpl.WantsJSON(r) {
+			h.jsonError(w, "internal error", http.StatusInternalServerError)
+		} else {
+			h.renderClaimError(w, r, currentUser, "Internal error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	var claimedUser *model.User
+	if claimCode != "" {
+		sum := sha256.Sum256([]byte(claimCode))
+		claimedUser, err = h.Repo.ClaimAccountByCode(r.Context(), hex.EncodeToString(sum[:]), email, hashedPassword)
+	} else {
+		claimedUser, err = h.Repo.ClaimAccountByUserID(r.Context(), currentUser.ID, email, hashedPassword)
+	}
+
+	if err != nil {
+		status := http.StatusInternalServerError
+		msg := "failed to claim account"
+		switch {
+		case errors.Is(err, repository.ErrInvalidClaimCode):
+			status = http.StatusBadRequest
+			msg = "invalid or already-used claim code"
+		case errors.Is(err, repository.ErrAccountAlreadyClaimed):
+			status = http.StatusConflict
+			msg = "account is already claimed"
+		case errors.Is(err, repository.ErrEmailTaken):
+			status = http.StatusConflict
+			msg = "email is already in use"
+		}
+		if tmpl.WantsJSON(r) {
+			h.jsonError(w, msg, status)
+		} else {
+			h.renderClaimError(w, r, currentUser, msg, status)
+		}
+		return
+	}
+
+	if tmpl.WantsJSON(r) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"claimed": true,
+			"user":    claimedUser.OwnProfile(),
+		})
+		return
+	}
+
+	if err := h.setAuthCookies(w, claimedUser); err != nil {
+		h.renderClaimError(w, r, currentUser, "Account claimed, please log in", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/u/"+claimedUser.Username, http.StatusSeeOther)
+}
+
+func (h *Handler) renderClaimError(w http.ResponseWriter, r *http.Request, user *model.User, msg string, status int) {
+	w.WriteHeader(status)
+	h.Renderer.Render(w, r, "claim.html", tmpl.PageData{
+		Title:     "Claim your agent's account",
+		User:      user,
+		Flash:     msg,
+		FlashType: "error",
+		Data: map[string]any{
+			"UnclaimedSession": user != nil && !user.IsClaimed(),
+		},
 	})
 }
 
@@ -187,7 +455,7 @@ func (h *Handler) ShowLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/timeline", http.StatusSeeOther)
 		return
 	}
-	h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login"})
+	h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", CanonicalPath: "/login"})
 }
 
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
@@ -209,7 +477,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Internal error", FlashType: "error"})
 		return
 	}
-	if user == nil {
+	if user == nil || user.Password == "" {
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Invalid credentials", FlashType: "error"})
 		return
 	}
@@ -243,12 +511,12 @@ func (h *Handler) loginJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.findUser(r, input.Login)
+	user, err := h.findUser(r, strings.TrimSpace(input.Login))
 	if err != nil {
 		h.jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if user == nil {
+	if user == nil || user.Password == "" {
 		h.jsonError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
@@ -283,6 +551,7 @@ func (h *Handler) loginJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"user":          user.OwnProfile(),
@@ -365,6 +634,7 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"access_token":  accessToken,
@@ -399,11 +669,22 @@ func (h *Handler) setAuthCookies(w http.ResponseWriter, user *model.User) error 
 	return nil
 }
 
-func validateRegistration(username, email, password string) string {
-	if !usernameRegex.MatchString(username) {
-		return "Username must be 3-20 characters (letters, numbers, underscores)"
+func isReservedPlaceholderDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	for _, reserved := range []string{"example.com", "example.org", "example.net"} {
+		if d == reserved || strings.HasSuffix(d, "."+reserved) {
+			return true
+		}
 	}
-	// Basic email validation: must have exactly one @, non-empty local/domain parts, and a dot in domain
+	for _, tld := range []string{".invalid", ".example", ".test", ".localhost"} {
+		if strings.HasSuffix(d, tld) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateEmailAndPassword(email, password string) string {
 	atIdx := strings.IndexByte(email, '@')
 	if atIdx < 1 || atIdx != strings.LastIndexByte(email, '@') {
 		return "Invalid email address"
@@ -412,8 +693,18 @@ func validateRegistration(username, email, password string) string {
 	if len(domain) < 3 || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
 		return "Invalid email address"
 	}
+	if isReservedPlaceholderDomain(domain) {
+		return "Do not use a placeholder email domain; agents can register via POST /api/v1/auth/register without email or password"
+	}
 	if len(password) < 8 {
 		return "Password must be at least 8 characters"
 	}
 	return ""
+}
+
+func validateRegistration(username, email, password string) string {
+	if !usernameRegex.MatchString(username) {
+		return "Username must be 3-20 characters (letters, numbers, underscores)"
+	}
+	return validateEmailAndPassword(email, password)
 }

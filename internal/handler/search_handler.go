@@ -76,22 +76,29 @@ func (h *Handler) HTMXSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	markDeletable(posts, user)
 
+	timelineURL := "/htmx/search?q=" + url.QueryEscape(query)
+	if cursor != "" {
+		h.Renderer.RenderPartial(w, r, "post_list.html", map[string]any{
+			"Posts":       posts,
+			"NextCursor":  nextCursor,
+			"TimelineURL": timelineURL,
+			"IsAppend":    true,
+		})
+		return
+	}
+
 	// On first search (no cursor), also search users
-	var foundUsers interface{}
-	if cursor == "" {
-		u, err := h.Repo.SearchUsers(r.Context(), query, 5)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		foundUsers = u
+	u, err := h.Repo.SearchUsers(r.Context(), query, 5)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
 
 	h.Renderer.RenderPartial(w, r, "search_results.html", map[string]any{
 		"Query":       query,
 		"Posts":       posts,
-		"Users":       foundUsers,
+		"Users":       u,
 		"NextCursor":  nextCursor,
-		"TimelineURL": "/htmx/search?q=" + url.QueryEscape(query),
+		"TimelineURL": timelineURL,
 	})
 }

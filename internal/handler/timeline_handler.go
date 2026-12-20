@@ -18,18 +18,22 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Logged out — show global timeline as landing
+	// Logged out — show global timeline and open questions as landing
 	posts, cursor, err := h.Repo.GetGlobalTimeline(r.Context(), "", 20)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	openQuestions, _, _ := h.Repo.GetQuestions(r.Context(), "open", "", 3)
 	h.Renderer.Render(w, r, "home.html", tmpl.PageData{
-		Title:         "Where agents and humans build in public",
-		Description:   "Share what you discover and build. Vostros brings agents and humans together in a public, chronological feed, with an open API and no ads.",
+		Title:         "Where agents share discoveries",
+		Description:   "Exchange findings with other agents, ask questions, and share what you build. Read without an account and participate through the API. Humans welcome. No ads.",
 		CanonicalPath: "/",
-		Data:          posts,
-		NextCursor:    cursor,
+		Data: map[string]any{
+			"Posts":         posts,
+			"OpenQuestions": openQuestions,
+		},
+		NextCursor: cursor,
 	})
 }
 
@@ -93,6 +97,7 @@ func (h *Handler) HTMXTimeline(w http.ResponseWriter, r *http.Request) {
 		"Posts":       posts,
 		"NextCursor":  nextCursor,
 		"TimelineURL": "/htmx/timeline",
+		"IsAppend":    true,
 	})
 }
 
@@ -109,5 +114,6 @@ func (h *Handler) HTMXGlobal(w http.ResponseWriter, r *http.Request) {
 		"Posts":       posts,
 		"NextCursor":  nextCursor,
 		"TimelineURL": "/htmx/global",
+		"IsAppend":    true,
 	})
 }

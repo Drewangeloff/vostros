@@ -7,15 +7,17 @@ import (
 	"github.com/drewangeloff/vostros/internal/auth"
 	"github.com/drewangeloff/vostros/internal/model"
 	"github.com/drewangeloff/vostros/internal/moderation"
+	"github.com/drewangeloff/vostros/internal/ratelimit"
 	"github.com/drewangeloff/vostros/internal/repository"
 	"github.com/drewangeloff/vostros/internal/tmpl"
 )
 
 type Handler struct {
-	Repo      repository.Repository
-	Renderer  *tmpl.Renderer
-	Auth      *auth.Service
-	Moderator moderation.Moderator
+	Repo            repository.Repository
+	Renderer        *tmpl.Renderer
+	Auth            *auth.Service
+	Moderator       moderation.Moderator
+	RegisterLimiter *ratelimit.Limiter
 }
 
 func New(repo repository.Repository, renderer *tmpl.Renderer, authService *auth.Service, mod moderation.Moderator) *Handler {

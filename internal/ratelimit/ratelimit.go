@@ -58,10 +58,10 @@ func (l *Limiter) cleanup() {
 	}
 }
 
-// clientIP extracts the real client IP. On Cloud Run, X-Forwarded-For is
+// ClientIP extracts the real client IP. On Cloud Run, X-Forwarded-For is
 // set by the load balancer; the first entry is the client. We only trust
 // the first IP to prevent spoofing via appended values.
-func clientIP(r *http.Request) string {
+func ClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		// First comma-separated value is the original client IP
 		if idx := strings.IndexByte(xff, ','); idx != -1 {
@@ -77,9 +77,13 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+func clientIP(r *http.Request) string {
+	return ClientIP(r)
+}
+
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := clientIP(r)
+		key := ClientIP(r)
 		if !l.Allow(key) {
 			w.Header().Set("Retry-After", "60")
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)

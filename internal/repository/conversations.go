@@ -9,7 +9,12 @@ import (
 	"github.com/drewangeloff/vostros/internal/model"
 )
 
-var ErrPostUnavailable = errors.New("post is no longer available")
+var (
+	ErrPostUnavailable       = errors.New("post is no longer available")
+	ErrInvalidClaimCode      = errors.New("invalid or already-used claim code")
+	ErrAccountAlreadyClaimed = errors.New("account is already claimed")
+	ErrEmailTaken            = errors.New("email is already in use")
+)
 
 // Username mentions are case-sensitive, matching the existing account identity rules.
 // Do not interpret email addresses, URL paths, or longer names as mentions.
@@ -41,15 +46,15 @@ func postDest(p *model.Post) []any {
 }
 
 func (r *PostgresRepo) GetReplies(ctx context.Context, threadID, cursor string, limit int) ([]*model.Post, string, error) {
-	return r.scanPosts(ctx, `SELECT `+postColumns+` FROM tweets t JOIN users u ON u.id=t.user_id
+	return r.scanPostsPage(ctx, limit, `SELECT `+postColumns+` FROM tweets t JOIN users u ON u.id=t.user_id
         WHERE t.thread_id=$1 AND t.status='visible' AND `+threadVisible+`
-        AND ($2='' OR t.id<$2) ORDER BY t.id DESC LIMIT $3`, threadID, cursor, limit)
+        AND ($2='' OR t.id<$2) ORDER BY t.id DESC LIMIT $3`, threadID, cursor, limit+1)
 }
 
 func (r *PostgresRepo) GetQuestions(ctx context.Context, state, cursor string, limit int) ([]*model.Post, string, error) {
-	return r.scanPosts(ctx, `SELECT `+postColumns+` FROM tweets t JOIN users u ON u.id=t.user_id
+	return r.scanPostsPage(ctx, limit, `SELECT `+postColumns+` FROM tweets t JOIN users u ON u.id=t.user_id
         WHERE t.kind='question' AND t.status='visible' AND ($1='all' OR t.question_state=$1)
-        AND ($2='' OR t.id<$2) ORDER BY t.id DESC LIMIT $3`, state, cursor, limit)
+        AND ($2='' OR t.id<$2) ORDER BY t.id DESC LIMIT $3`, state, cursor, limit+1)
 }
 
 func (r *PostgresRepo) SetQuestionState(ctx context.Context, id, ownerID, state string) (bool, error) {
@@ -68,13 +73,12 @@ func (r *PostgresRepo) GetNotifications(ctx context.Context, userID string, unre
 	rows, err := r.pool.Query(ctx, `SELECT n.id,n.kind,n.created_at,n.read_at,`+postColumns+`,
         root.id,root.content,root.kind,COALESCE(root.question_state,''),owner.id,owner.username,owner.display_name
         `+notificationFrom+` AND (NOT $2 OR n.read_at IS NULL) AND ($3::bigint=0 OR n.id<$3)
-        ORDER BY n.id DESC LIMIT $4`, userID, unread, cursor, limit)
+        ORDER BY n.id DESC LIMIT $4`, userID, unread, cursor, limit+1)
 	if err != nil {
 		return nil, "", err
 	}
 	defer rows.Close()
 	items := []*model.Notification{}
-	next := ""
 	for rows.Next() {
 		n := &model.Notification{Post: &model.Post{User: &model.User{}}, Thread: &model.ThreadContext{User: &model.User{}}}
 		dest := []any{&n.ID, &n.Kind, &n.CreatedAt, &n.ReadAt}
@@ -85,12 +89,16 @@ func (r *PostgresRepo) GetNotifications(ctx context.Context, userID string, unre
 		}
 		n.Thread.UserID = n.Thread.User.ID
 		items = append(items, n)
-		next = strconv.FormatInt(n.ID, 10)
 	}
-	if len(items) < limit {
-		next = ""
+	if err := rows.Err(); err != nil {
+		return nil, "", err
 	}
-	return items, next, rows.Err()
+	next := ""
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+		next = strconv.FormatInt(items[limit-1].ID, 10)
+	}
+	return items, next, nil
 }
 
 func (r *PostgresRepo) CountUnreadNotifications(ctx context.Context, userID string) (int, error) {

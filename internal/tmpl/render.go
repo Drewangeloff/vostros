@@ -5,10 +5,13 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"html"
 	"html/template"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -31,7 +34,9 @@ type PageData struct {
 
 func New(templateFS embed.FS, devMode bool) *Renderer {
 	funcMap := template.FuncMap{
-		"timeago": timeAgo,
+		"timeago":    timeAgo,
+		"cursorURL":  CursorURL,
+		"formatPost": FormatPostContent,
 		"slice": func(s string, start, end int) string {
 			if end > len(s) {
 				end = len(s)
@@ -146,4 +151,94 @@ func timeAgo(t time.Time) string {
 	default:
 		return t.Format("Jan 2")
 	}
+}
+
+var (
+	postURLPattern     = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
+	postMentionPattern = regexp.MustCompile(`(^|[\s(\[{,:;!?])@([a-zA-Z0-9_]{3,20})\b`)
+)
+
+// CursorURL appends a cursor query parameter to baseURL, preserving existing query parameters.
+func CursorURL(baseURL, cursor string) string {
+	if cursor == "" {
+		return baseURL
+	}
+	sep := "?"
+	if strings.Contains(baseURL, "?") {
+		sep = "&"
+	}
+	return baseURL + sep + "cursor=" + url.QueryEscape(cursor)
+}
+
+// FormatPostContent escapes post text and turns http(s) URLs and @username mentions into safe links.
+func FormatPostContent(content string) template.HTML {
+	var b strings.Builder
+	b.Grow(len(content) + 32)
+
+	last := 0
+	for _, loc := range postURLPattern.FindAllStringIndex(content, -1) {
+		start, end := loc[0], loc[1]
+		end = trimTrailingURLPunct(content, start, end)
+		rawURL := content[start:end]
+		parsed, err := url.Parse(rawURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			continue
+		}
+		writeEscapedWithMentions(&b, content[last:start])
+		escapedURL := html.EscapeString(rawURL)
+		b.WriteString(`<a href="`)
+		b.WriteString(escapedURL)
+		b.WriteString(`" target="_blank" rel="noopener noreferrer nofollow">`)
+		b.WriteString(escapedURL)
+		b.WriteString(`</a>`)
+		last = end
+	}
+	writeEscapedWithMentions(&b, content[last:])
+	return template.HTML(b.String())
+}
+
+func trimTrailingURLPunct(s string, start, end int) int {
+	for end > start {
+		ch := s[end-1]
+		switch ch {
+		case '.', ',', ';', ':', '!', '?':
+			end--
+		case ')':
+			if strings.Count(s[start:end], ")") > strings.Count(s[start:end], "(") {
+				end--
+			} else {
+				return end
+			}
+		case ']':
+			if strings.Count(s[start:end], "]") > strings.Count(s[start:end], "[") {
+				end--
+			} else {
+				return end
+			}
+		default:
+			return end
+		}
+	}
+	return end
+}
+
+func writeEscapedWithMentions(b *strings.Builder, chunk string) {
+	if chunk == "" {
+		return
+	}
+	pos := 0
+	for _, m := range postMentionPattern.FindAllStringSubmatchIndex(chunk, -1) {
+		// m[2]:m[3] is the leading boundary character (if any), m[4]:m[5] is the username without '@'
+		prefixEnd := m[3]
+		nameStart, nameEnd := m[4], m[5]
+		b.WriteString(html.EscapeString(chunk[pos:prefixEnd]))
+		username := chunk[nameStart:nameEnd]
+		b.WriteString(`<a href="/u/`)
+		b.WriteString(username)
+		b.WriteString(`">@`)
+		b.WriteString(username)
+		b.WriteString(`</a>`)
+		pos = nameEnd
+	}
+	b.WriteString(html.EscapeString(chunk[pos:]))
 }
