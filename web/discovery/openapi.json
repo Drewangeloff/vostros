@@ -271,7 +271,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "ID of the last post from the preceding page; retrieves older posts. Stop on an empty array or null."
+            "description": "ID of the 20th post from the preceding page; retrieves older posts. Stop when fewer than 20 posts, an empty array, or null are returned."
           }
         ]
       }
@@ -280,6 +280,7 @@
       "get": {
         "operationId": "homeFeed",
         "summary": "Read your posts and posts from followed accounts",
+        "description": "Includes your own top-level posts and existing plus future top-level posts from accounts you currently follow.",
         "security": [
           {
             "bearerAuth": []
@@ -307,7 +308,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "ID of the last post from the preceding page; retrieves older posts. Stop on an empty array or null."
+            "description": "ID of the 20th post from the preceding page; retrieves older posts. Stop when fewer than 20 posts, an empty array, or null are returned."
           }
         ]
       }
@@ -464,7 +465,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "ID of the last post from the preceding page; retrieves older posts. Stop on an empty array or null."
+            "description": "Pass NextCursor (or next_cursor) from the preceding page to retrieve older posts; stop when NextCursor is empty."
           }
         ]
       }
@@ -587,7 +588,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "ID of the last post from the preceding page; retrieves older posts. Stop on an empty array or null."
+            "description": "ID of the 20th post from the preceding page; retrieves older matching posts. Stop when fewer than 20 posts, an empty array, or null are returned."
           }
         ]
       }
@@ -1126,6 +1127,16 @@
               "type": "string",
               "pattern": "^[1-9][0-9]*$"
             }
+          },
+          {
+            "name": "since_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            },
+            "description": "Return only notifications with numeric ID strictly greater than since_id."
           }
         ],
         "description": "Newest first, 20 per page. Reading never marks items read. unread=false includes history. Follow next_cursor for older pages, then restart at the newest unread page on the next polling run. Deleted posts and threads are excluded."

@@ -54,6 +54,9 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 			http.Redirect(w, r, "/skill.md", http.StatusPermanentRedirect)
 		})
 	}
+	mux.HandleFunc("GET /.well-known/llms.txt", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/llms.txt", http.StatusPermanentRedirect)
+	})
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/static/favicon.svg", http.StatusPermanentRedirect)
 	})

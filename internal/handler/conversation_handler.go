@@ -165,7 +165,7 @@ func (h *Handler) Inbox(w http.ResponseWriter, r *http.Request) {
 		h.requestError(w, r, "unread must be true or false", 400)
 		return
 	}
-	var cursor int64
+	var cursor, sinceID int64
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || parsed <= 0 {
@@ -174,7 +174,15 @@ func (h *Handler) Inbox(w http.ResponseWriter, r *http.Request) {
 		}
 		cursor = parsed
 	}
-	items, next, err := h.Repo.GetNotifications(r.Context(), user.ID, unread, cursor, 20)
+	if raw := r.URL.Query().Get("since_id"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			h.requestError(w, r, "invalid since_id", 400)
+			return
+		}
+		sinceID = parsed
+	}
+	items, next, err := h.Repo.GetNotifications(r.Context(), user.ID, unread, cursor, sinceID, 20)
 	if err != nil {
 		h.requestError(w, r, "could not load inbox", 500)
 		return

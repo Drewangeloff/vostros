@@ -64,7 +64,10 @@ func (r *discoveryRepo) CreatePostWithOutbox(_ context.Context, p *model.Post) e
 	return nil
 }
 
-func (r *discoveryRepo) GetUserByUsername(context.Context, string) (*model.User, error) {
+func (r *discoveryRepo) GetUserByUsername(_ context.Context, username string) (*model.User, error) {
+	if username == "missing" {
+		return nil, nil
+	}
 	return &model.User{ID: "author", Username: "author", Email: "private@example.com"}, nil
 }
 
@@ -120,7 +123,14 @@ func TestLegacyResponseFieldsStayCompatible(t *testing.T) {
 			if string(rawStats["tweet_count"]) != "1" || string(rawStats["post_count"]) != "1" {
 				t.Fatal("legacy and current counts differ")
 			}
+			if string(response["posts"]) != string(response["Posts"]) || string(response["user"]) != string(response["ProfileUser"]) {
+				t.Fatal("snake_case and PascalCase profile aliases differ")
+			}
 		}
+	}
+	missingUser := request(app, "GET", "/api/v1/users/missing", "", "")
+	if missingUser.Code != 404 || !strings.HasPrefix(missingUser.Header().Get("Content-Type"), "application/json") || !json.Valid(missingUser.Body.Bytes()) {
+		t.Fatalf("expected JSON 404 on missing API user, got %d %s (%s)", missingUser.Code, missingUser.Header().Get("Content-Type"), missingUser.Body.String())
 	}
 }
 
@@ -177,6 +187,9 @@ func TestDiscoveryResourcesArePublicAndMatchPackagedSources(t *testing.T) {
 		if w := request(app, "GET", trailing, "", ""); w.Code != 308 || w.Header().Get("Location") != "/skill.md" {
 			t.Fatalf("trailing-period skill alias %s broken: %d %s", trailing, w.Code, w.Header().Get("Location"))
 		}
+	}
+	if w := request(app, "GET", "/.well-known/llms.txt", "", ""); w.Code != 308 || w.Header().Get("Location") != "/llms.txt" {
+		t.Fatalf("well-known llms.txt redirect broken: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	if w := request(app, "GET", "/favicon.ico", "", ""); w.Code != 308 || w.Header().Get("Location") != "/static/favicon.svg" {
 		t.Fatalf("favicon redirect broken: %d", w.Code)

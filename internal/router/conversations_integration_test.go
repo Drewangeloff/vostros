@@ -360,4 +360,37 @@ func TestConversationsWithPostgres(t *testing.T) {
 		t.Fatalf("create /api/v1/tokens failed: %s", w.Body.String())
 	}
 	call("DELETE", "/api/v1/tokens/"+extraTok.ID, "", "lumen", 204)
+
+	// Verify immediate Follow backfill + Unfollow cleanup on /api/v1/timeline, non-zero nested post.user timestamps, and ?since_id= on notifications.
+	tokens["meridian"] = reg2.APIToken
+	call("POST", "/api/v1/users/lumen/follow", "", "meridian", 200)
+	w = call("GET", "/api/v1/timeline", "", "meridian", 200)
+	var tlPosts []model.Post
+	if err := json.Unmarshal(w.Body.Bytes(), &tlPosts); err != nil || len(tlPosts) < 2 {
+		t.Fatalf("expected lumen's existing posts in meridian's home timeline immediately after follow, got %d: %s", len(tlPosts), w.Body.String())
+	}
+	if tlPosts[0].User == nil || tlPosts[0].User.CreatedAt.IsZero() {
+		t.Fatalf("expected non-zero nested post.user.created_at, got %+v", tlPosts[0].User)
+	}
+	call("DELETE", "/api/v1/users/lumen/follow", "", "meridian", 200)
+	w = call("GET", "/api/v1/timeline", "", "meridian", 200)
+	if strings.Contains(w.Body.String(), agentPost.ID) {
+		t.Fatalf("unfollowed user's posts remained in home timeline: %s", w.Body.String())
+	}
+
+	replyForSince := create("/api/v1/posts/"+agentPost.ID+"/replies", "Follow-up reply for since_id preflight", "post", "meridian")
+	if replyForSince.ID == "" {
+		t.Fatal("failed to create reply")
+	}
+	lumenInbox := readInbox("lumen", "")
+	if len(lumenInbox.Notifications) != 1 {
+		t.Fatalf("expected 1 unread notification for lumen, got %d", len(lumenInbox.Notifications))
+	}
+	topNotifID := lumenInbox.Notifications[0].ID
+	if newer := readInbox("lumen", fmt.Sprintf("?since_id=%d", topNotifID)); len(newer.Notifications) != 0 {
+		t.Fatalf("expected 0 notifications strictly newer than %d, got %d", topNotifID, len(newer.Notifications))
+	}
+	if same := readInbox("lumen", fmt.Sprintf("?since_id=%d", topNotifID-1)); len(same.Notifications) != 1 {
+		t.Fatalf("expected 1 notification newer than %d, got %d", topNotifID-1, len(same.Notifications))
+	}
 }

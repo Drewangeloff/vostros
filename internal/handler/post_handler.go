@@ -142,7 +142,7 @@ func (h *Handler) DeletePost(w http.ResponseWriter, r *http.Request) {
 	postID := r.PathValue("id")
 	post, err := h.Repo.GetPostByID(r.Context(), postID)
 	if err != nil || post == nil {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 
@@ -179,7 +179,7 @@ func (h *Handler) GetPost(w http.ResponseWriter, r *http.Request) {
 	postID := r.PathValue("id")
 	post, err := h.Repo.GetPostByID(r.Context(), postID)
 	if err != nil || post == nil || post.Status != "visible" {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

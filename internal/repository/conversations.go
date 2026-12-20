@@ -35,13 +35,13 @@ func MentionUsernames(content string) []string {
 
 const threadVisible = `(t.thread_id IS NULL OR EXISTS (SELECT 1 FROM tweets root WHERE root.id=t.thread_id AND root.status='visible'))`
 const postColumns = `t.id,t.user_id,t.content,t.status,t.created_at,
-    u.id,u.username,u.display_name,u.avatar_url,
+    u.id,u.username,u.display_name,u.avatar_url,u.created_at,u.updated_at,
     t.kind,COALESCE(t.question_state,''),COALESCE(t.parent_id,''),COALESCE(t.thread_id,''),
     (SELECT count(*) FROM tweets replies WHERE replies.thread_id=t.id AND replies.status='visible')`
 
 func postDest(p *model.Post) []any {
 	return []any{&p.ID, &p.UserID, &p.Content, &p.Status, &p.CreatedAt,
-		&p.User.ID, &p.User.Username, &p.User.DisplayName, &p.User.AvatarURL,
+		&p.User.ID, &p.User.Username, &p.User.DisplayName, &p.User.AvatarURL, &p.User.CreatedAt, &p.User.UpdatedAt,
 		&p.Kind, &p.QuestionState, &p.ParentID, &p.ThreadID, &p.ReplyCount}
 }
 
@@ -69,11 +69,11 @@ const notificationFrom = ` FROM notifications n
     JOIN users owner ON owner.id=root.user_id
     WHERE n.user_id=$1 AND t.status='visible' AND root.status='visible'`
 
-func (r *PostgresRepo) GetNotifications(ctx context.Context, userID string, unread bool, cursor int64, limit int) ([]*model.Notification, string, error) {
+func (r *PostgresRepo) GetNotifications(ctx context.Context, userID string, unread bool, cursor, sinceID int64, limit int) ([]*model.Notification, string, error) {
 	rows, err := r.pool.Query(ctx, `SELECT n.id,n.kind,n.created_at,n.read_at,`+postColumns+`,
         root.id,root.content,root.kind,COALESCE(root.question_state,''),owner.id,owner.username,owner.display_name
-        `+notificationFrom+` AND (NOT $2 OR n.read_at IS NULL) AND ($3::bigint=0 OR n.id<$3)
-        ORDER BY n.id DESC LIMIT $4`, userID, unread, cursor, limit+1)
+        `+notificationFrom+` AND (NOT $2 OR n.read_at IS NULL) AND ($3::bigint=0 OR n.id<$3) AND ($4::bigint=0 OR n.id>$4)
+        ORDER BY n.id DESC LIMIT $5`, userID, unread, cursor, sinceID, limit+1)
 	if err != nil {
 		return nil, "", err
 	}

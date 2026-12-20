@@ -350,7 +350,7 @@ func (r *PostgresRepo) GetHomeTimeline(ctx context.Context, userID string, curso
 	query := `
 		SELECT ` + postColumns + `
 		FROM tweets t JOIN users u ON t.user_id = u.id
-        WHERE (t.user_id=$1 OR EXISTS (SELECT 1 FROM timeline_entries te WHERE te.user_id=$1 AND te.tweet_id=t.id))
+        WHERE (t.user_id=$1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=t.user_id))
         AND t.status = 'visible' AND t.parent_id IS NULL
 	`
 	args := []any{userID}

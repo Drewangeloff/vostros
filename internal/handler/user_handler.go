@@ -12,7 +12,7 @@ func (h *Handler) Profile(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
 	profileUser, err := h.Repo.GetUserByUsername(r.Context(), username)
 	if err != nil || profileUser == nil {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 
@@ -48,21 +48,29 @@ func (h *Handler) Profile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if tmpl.WantsJSON(r) {
-		// Preserve response fields used by clients of the original tweet API.
-		data["Tweets"] = posts
-		data["Stats"] = map[string]any{
+		// Preserve response fields used by clients of the original tweet API,
+		// while also providing snake_case aliases matching the rest of /api/v1/.
+		statsMap := map[string]any{
 			"user_id":         stats.UserID,
 			"follower_count":  stats.FollowerCount,
 			"following_count": stats.FollowingCount,
 			"post_count":      stats.PostCount,
 			"tweet_count":     stats.PostCount,
 		}
+		data["Tweets"] = posts
+		data["Stats"] = statsMap
 		// Use PublicProfile to avoid leaking email; include email only for own profile
 		profileData := profileUser.PublicProfile()
 		if currentUser != nil && currentUser.ID == profileUser.ID {
 			profileData = profileUser.OwnProfile()
 		}
 		data["ProfileUser"] = profileData
+		data["user"] = profileData
+		data["stats"] = statsMap
+		data["posts"] = posts
+		data["next_cursor"] = cursor
+		data["is_following"] = isFollowing
+		data["is_own_profile"] = data["IsOwnProfile"]
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(data)
 		return
@@ -90,7 +98,7 @@ func (h *Handler) Follow(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
 	target, err := h.Repo.GetUserByUsername(r.Context(), username)
 	if err != nil || target == nil {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 
@@ -135,7 +143,7 @@ func (h *Handler) Unfollow(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
 	target, err := h.Repo.GetUserByUsername(r.Context(), username)
 	if err != nil || target == nil {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 
@@ -160,7 +168,7 @@ func (h *Handler) HTMXUserPosts(w http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("username")
 	profileUser, err := h.Repo.GetUserByUsername(r.Context(), username)
 	if err != nil || profileUser == nil {
-		http.NotFound(w, r)
+		h.NotFound(w, r)
 		return
 	}
 	currentUser := ctxutil.GetUser(r.Context())
