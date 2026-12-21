@@ -89,6 +89,7 @@ func (h *Handler) issueAPIToken(ctx context.Context, userID, name string) (strin
 func (h *Handler) CreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	user := ctxutil.GetUser(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 
 	var name string
 	if tmpl.WantsJSON(r) {

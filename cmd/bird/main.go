@@ -51,7 +51,8 @@ func main() {
 	renderer := tmpl.New(root.TemplateFS, cfg.DevMode)
 	mod := moderation.NewRegexModerator()
 	h := handler.New(repo, renderer, authService, mod)
-	h.RegisterLimiter = ratelimit.New(6, time.Hour) // 6 signups per hour per IP
+	h.RegisterLimiter = ratelimit.New(6, time.Hour)     // 6 signups per hour per IP
+	h.AuthLimiter = ratelimit.New(20, 15*time.Minute)  // 20 auth/claim/refresh attempts per 15m per IP
 	authMiddleware := auth.NewMiddleware(authService, repo)
 	limiter := ratelimit.New(100, time.Minute) // 100 requests per minute per IP
 	mux := router.New(h, root.StaticFS, root.DiscoveryFS, authMiddleware, limiter)
@@ -61,11 +62,13 @@ func main() {
 	go outboxProcessor.Start(ctx)
 
 	srv := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              ":" + cfg.Port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
 	}
 
 	// Graceful shutdown

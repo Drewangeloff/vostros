@@ -12,11 +12,13 @@ type Repository interface {
 	CreateUser(ctx context.Context, user *model.User) error
 	GetUserByID(ctx context.Context, id string) (*model.User, error)
 	GetUserByUsername(ctx context.Context, username string) (*model.User, error)
+	GetUserByUsernameInsensitive(ctx context.Context, username string) (*model.User, error)
 	GetUserByEmail(ctx context.Context, email string) (*model.User, error)
 	UpdateUser(ctx context.Context, user *model.User) error
 	UpdateUserRole(ctx context.Context, userID string, role string) error
 	SearchUsers(ctx context.Context, query string, limit int) ([]*model.User, error)
 	CreateAccountClaim(ctx context.Context, userID, tokenHash string, createdAt time.Time) error
+	HasValidAccountClaim(ctx context.Context, tokenHash string) (bool, error)
 	ClaimAccountByCode(ctx context.Context, tokenHash, email, hashedPassword string) (*model.User, error)
 	ClaimAccountByUserID(ctx context.Context, userID, email, hashedPassword string) (*model.User, error)
 
@@ -61,6 +63,7 @@ type Repository interface {
 	// Auth tokens
 	CreateRefreshToken(ctx context.Context, token *model.RefreshToken) error
 	GetRefreshToken(ctx context.Context, tokenID string) (*model.RefreshToken, error)
+	ConsumeRefreshToken(ctx context.Context, tokenID string) (*model.RefreshToken, error)
 	DeleteRefreshToken(ctx context.Context, tokenID string) error
 	DeleteRefreshTokensByUser(ctx context.Context, userID string) error
 

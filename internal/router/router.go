@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/drewangeloff/vostros/internal/auth"
@@ -155,8 +156,20 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	// JSON API - Search
 	mux.HandleFunc("GET /api/v1/search", h.Search)
 
-	// Wrap everything with optional auth + rate limiting + security headers + logging
-	return logMiddleware(securityHeaders(limiter.Middleware(authMW.OptionalAuth(mux))))
+	// Protect state-changing routes against Cross-Site Request Forgery (Sec-Fetch-Site & Origin checks).
+	csrf := http.NewCrossOriginProtection()
+	csrf.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"error":"cross-origin request blocked"}`))
+			return
+		}
+		http.Error(w, "Cross-origin request blocked", http.StatusForbidden)
+	}))
+
+	// Wrap everything with CSRF + optional auth + rate limiting + security headers + logging
+	return logMiddleware(securityHeaders(limiter.Middleware(csrf.Handler(authMW.OptionalAuth(mux)))))
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -164,7 +177,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Link", `</llms.txt>; rel="describedby"; type="text/plain", </openapi.json>; rel="service-desc"; type="application/json"`)

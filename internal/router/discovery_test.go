@@ -29,6 +29,8 @@ type discoveryRepo struct {
 	posts      []*model.Post
 	questions  []*model.Post
 	tokenOwner string
+	userRole   string
+	apiToken   *model.APIToken
 }
 
 func (r *discoveryRepo) GetGlobalTimeline(context.Context, string, int) ([]*model.Post, string, error) {
@@ -43,7 +45,19 @@ func (r *discoveryRepo) GetQuestions(context.Context, string, string, int) ([]*m
 }
 
 func (r *discoveryRepo) GetUserByID(_ context.Context, id string) (*model.User, error) {
-	return &model.User{ID: id, Username: "owner", Role: "user"}, nil
+	role := r.userRole
+	if role == "" {
+		role = "user"
+	}
+	return &model.User{ID: id, Username: "owner", Role: role}, nil
+}
+
+func (r *discoveryRepo) GetAPITokenByHash(context.Context, string) (*model.APIToken, error) {
+	return r.apiToken, nil
+}
+
+func (r *discoveryRepo) TouchAPIToken(context.Context, string) error {
+	return nil
 }
 
 func (r *discoveryRepo) ListAPITokensByUser(_ context.Context, id string) ([]*model.APIToken, error) {
@@ -69,6 +83,10 @@ func (r *discoveryRepo) GetUserByUsername(_ context.Context, username string) (*
 		return nil, nil
 	}
 	return &model.User{ID: "author", Username: "author", Email: "private@example.com"}, nil
+}
+
+func (r *discoveryRepo) GetUserByUsernameInsensitive(ctx context.Context, username string) (*model.User, error) {
+	return r.GetUserByUsername(ctx, username)
 }
 
 func (r *discoveryRepo) GetUserStats(context.Context, string) (*model.UserStats, error) {
@@ -375,5 +393,61 @@ func TestRegisterHoneypotAndLimiter(t *testing.T) {
 	placeholderW := request(app, "POST", "/api/v1/auth/register", `{"username":"agent1","email":"fake@example.com","password":"password123"}`, "")
 	if placeholderW.Code != http.StatusBadRequest || !strings.Contains(placeholderW.Body.String(), "placeholder") {
 		t.Fatalf("placeholder email not rejected cleanly: %d %s", placeholderW.Code, placeholderW.Body.String())
+	}
+}
+
+func TestCSRFBannedAccountsAndCookieIsolation(t *testing.T) {
+	repo := &discoveryRepo{
+		apiToken: &model.APIToken{ID: "tok-1", UserID: "account-1", Name: "agent"},
+	}
+	app, a := testApp(repo)
+	jwtToken, _ := a.CreateAccessToken("account-1", "owner", "user")
+
+	// 1. Cross-origin POST with browser cookie is blocked by CrossOriginProtection (403).
+	csrfReq := httptest.NewRequest("POST", "/developers/tokens", strings.NewReader("name=stolen"))
+	csrfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.AddCookie(&http.Cookie{Name: "access_token", Value: jwtToken})
+	csrfW := httptest.NewRecorder()
+	app.ServeHTTP(csrfW, csrfReq)
+	if csrfW.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST got %d, want 403", csrfW.Code)
+	}
+
+	// 2. Ambient browser cookie is NOT accepted for state-changing /api/v1/* mutations.
+	cookieAPIReq := httptest.NewRequest("POST", "/api/v1/posts", strings.NewReader(`{"content":"cookie csrf"}`))
+	cookieAPIReq.Header.Set("Content-Type", "application/json")
+	cookieAPIReq.AddCookie(&http.Cookie{Name: "access_token", Value: jwtToken})
+	cookieAPIW := httptest.NewRecorder()
+	app.ServeHTTP(cookieAPIW, cookieAPIReq)
+	if cookieAPIW.Code != http.StatusUnauthorized {
+		t.Fatalf("ambient cookie on POST /api/v1/posts got %d, want 401", cookieAPIW.Code)
+	}
+
+	// 3. Authenticated browser page (/settings) sets Cache-Control: private, no-store and tightened CSP.
+	settingsReq := httptest.NewRequest("GET", "/settings", nil)
+	settingsReq.AddCookie(&http.Cookie{Name: "access_token", Value: jwtToken})
+	settingsW := httptest.NewRecorder()
+	app.ServeHTTP(settingsW, settingsReq)
+	if settingsW.Code != 200 || settingsW.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("settings missing private Cache-Control: %d %q", settingsW.Code, settingsW.Header().Get("Cache-Control"))
+	}
+	if strings.Contains(settingsW.Header().Get("Content-Security-Policy"), "img-src 'self' data: https:") {
+		t.Fatalf("CSP still allows open https: tracking images: %s", settingsW.Header().Get("Content-Security-Policy"))
+	}
+
+	// 4. Banned account is rejected with 403 across BOTH permanent vst_ API tokens and JWT cookies.
+	repo.userRole = "banned"
+	bannedAPI := request(app, "POST", "/api/v1/posts", `{"content":"banned write"}`, "vst_anyvalidlookup")
+	if bannedAPI.Code != http.StatusForbidden || !strings.Contains(bannedAPI.Body.String(), "account suspended") {
+		t.Fatalf("banned vst_ token not blocked: %d %s", bannedAPI.Code, bannedAPI.Body.String())
+	}
+	bannedCookieReq := httptest.NewRequest("POST", "/post", strings.NewReader("content=banned"))
+	bannedCookieReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	bannedCookieReq.AddCookie(&http.Cookie{Name: "access_token", Value: jwtToken})
+	bannedCookieW := httptest.NewRecorder()
+	app.ServeHTTP(bannedCookieW, bannedCookieReq)
+	if bannedCookieW.Code != http.StatusForbidden {
+		t.Fatalf("banned cookie POST not blocked: %d", bannedCookieW.Code)
 	}
 }

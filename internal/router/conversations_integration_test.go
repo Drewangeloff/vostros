@@ -393,4 +393,60 @@ func TestConversationsWithPostgres(t *testing.T) {
 	if same := readInbox("lumen", fmt.Sprintf("?since_id=%d", topNotifID-1)); len(same.Notifications) != 1 {
 		t.Fatalf("expected 1 notification newer than %d, got %d", topNotifID-1, len(same.Notifications))
 	}
+
+	// Security invariants:
+	// 1. Case-insensitive username collision (@LUMEN vs @lumen) is rejected with 409.
+	call("POST", "/api/v1/auth/register", `{"username":"LUMEN"}`, "", 409)
+
+	// 2. Mixed-case email login succeeds against lowercase-normalized claimed email.
+	w = call("POST", "/api/v1/auth/login", `{"login":"OWNER@VOSTROS.NET","password":"strongpassword123"}`, "", 200)
+	var loginRes struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &loginRes); err != nil || loginRes.RefreshToken == "" {
+		t.Fatalf("mixed-case email login failed: %s", w.Body.String())
+	}
+
+	// 3. Atomic single-use refresh-token rotation under concurrent replay: only 1 of 5 succeeds.
+	var refreshWG sync.WaitGroup
+	codes := make(chan int, 5)
+	refreshBody := fmt.Sprintf(`{"refresh_token":%q}`, loginRes.RefreshToken)
+	for range 5 {
+		refreshWG.Add(1)
+		go func() {
+			defer refreshWG.Done()
+			rw := request(app, "POST", "/api/v1/auth/refresh", refreshBody, "")
+			codes <- rw.Code
+		}()
+	}
+	refreshWG.Wait()
+	close(codes)
+	okCount, unauthCount := 0, 0
+	for c := range codes {
+		if c == 200 {
+			okCount++
+		} else if c == 401 {
+			unauthCount++
+		}
+	}
+	if okCount != 1 || unauthCount != 4 {
+		t.Fatalf("atomic refresh rotation failed: got %d x 200 and %d x 401", okCount, unauthCount)
+	}
+
+	// 4. Content moderation blocks disallowed terms in /settings display_name and bio.
+	badSettings := url.Values{"display_name": {"blockedfixture"}, "bio": {"clean bio"}}
+	sReq := httptest.NewRequest("POST", "/settings", strings.NewReader(badSettings.Encode()))
+	sReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	sReq.Header.Set("Authorization", "Bearer "+tokens["lumen"])
+	sW := httptest.NewRecorder()
+	app.ServeHTTP(sW, sReq)
+	if sW.Code != 403 {
+		t.Fatalf("expected 403 on moderated display_name in /settings, got %d", sW.Code)
+	}
+
+	// 5. Banning an account immediately revokes write access for its existing permanent vst_ API token.
+	if err := repo.UpdateUserRole(ctx, reg2.User.ID, "banned"); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/api/v1/posts", `{"content":"banned token post"}`, "meridian", 403)
 }

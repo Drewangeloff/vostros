@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/drewangeloff/vostros/internal/auth"
 	"github.com/drewangeloff/vostros/internal/ctxutil"
@@ -44,6 +43,27 @@ func (h *Handler) allowRegistration(w http.ResponseWriter, r *http.Request) bool
 	return false
 }
 
+func (h *Handler) allowAuthAttempt(w http.ResponseWriter, r *http.Request, page, title string) bool {
+	if h.AuthLimiter == nil {
+		return true
+	}
+	if h.AuthLimiter.Allow(ratelimit.ClientIP(r)) {
+		return true
+	}
+	w.Header().Set("Retry-After", "900")
+	if tmpl.WantsJSON(r) {
+		h.jsonError(w, "too many authentication attempts; try again later", http.StatusTooManyRequests)
+	} else {
+		w.WriteHeader(http.StatusTooManyRequests)
+		h.Renderer.Render(w, r, page, tmpl.PageData{
+			Title:     title,
+			Flash:     "Too many attempts from this network. Please try again later.",
+			FlashType: "error",
+		})
+	}
+	return false
+}
+
 func (h *Handler) ShowRegister(w http.ResponseWriter, r *http.Request) {
 	if ctxutil.GetUser(r.Context()) != nil {
 		http.Redirect(w, r, "/timeline", http.StatusSeeOther)
@@ -58,7 +78,9 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Invalid form data", FlashType: "error"})
 		return
 	}
@@ -71,11 +93,20 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(r.FormValue("username"))
-	email := strings.TrimSpace(r.FormValue("email"))
+	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	password := r.FormValue("password")
 
 	if errMsg := validateRegistration(username, email, password); errMsg != "" {
 		w.WriteHeader(http.StatusBadRequest)
+		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: errMsg, FlashType: "error"})
+		return
+	}
+	if errMsg, forbidden := h.validateProfileFields(username, username, ""); errMsg != "" {
+		if forbidden {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: errMsg, FlashType: "error"})
 		return
 	}
@@ -84,8 +115,8 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check uniqueness (use identical message to prevent user enumeration)
-	existing, err := h.Repo.GetUserByUsername(r.Context(), username)
+	// Check case-insensitive uniqueness (use identical message to prevent user enumeration)
+	existing, err := h.Repo.GetUserByUsernameInsensitive(r.Context(), username)
 	if err != nil {
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Internal error", FlashType: "error"})
 		return
@@ -125,11 +156,11 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.Repo.CreateUser(r.Context(), user); err != nil {
-		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Failed to create account", FlashType: "error"})
+		w.WriteHeader(http.StatusConflict)
+		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Username or email already taken", FlashType: "error"})
 		return
 	}
 
-	// Auto-login
 	if err := h.setAuthCookies(w, user); err != nil {
 		h.Renderer.Render(w, r, "register.html", tmpl.PageData{Title: "Sign Up", Flash: "Internal error", FlashType: "error"})
 		return
@@ -153,7 +184,7 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(input.Username)
-	email := strings.TrimSpace(input.Email)
+	email := strings.ToLower(strings.TrimSpace(input.Email))
 	password := input.Password
 	displayName := strings.TrimSpace(input.DisplayName)
 	bio := strings.TrimSpace(input.Bio)
@@ -166,22 +197,16 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 	if displayName == "" {
 		displayName = username
 	}
-	if utf8.RuneCountInString(displayName) > 50 || len(displayName) > 100 {
-		h.jsonError(w, "display_name must be 50 characters or fewer", http.StatusBadRequest)
-		return
-	}
-	if utf8.RuneCountInString(bio) > 160 {
-		h.jsonError(w, "bio must be 160 characters or fewer", http.StatusBadRequest)
-		return
-	}
-	if bio != "" && h.Moderator != nil {
-		if ok, reason := h.Moderator.Check(bio); !ok {
-			h.jsonError(w, reason, http.StatusForbidden)
-			return
+	if errMsg, forbidden := h.validateProfileFields(username, displayName, bio); errMsg != "" {
+		if forbidden {
+			h.jsonError(w, errMsg, http.StatusForbidden)
+		} else {
+			h.jsonError(w, errMsg, http.StatusBadRequest)
 		}
+		return
 	}
-	if len(tokenName) > 64 {
-		h.jsonError(w, "token_name must be 64 characters or fewer", http.StatusBadRequest)
+	if len(tokenName) > 64 || hasDisallowedControlChars(tokenName, false) {
+		h.jsonError(w, "token_name must be 64 printable characters or fewer", http.StatusBadRequest)
 		return
 	}
 
@@ -201,7 +226,7 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existing, err := h.Repo.GetUserByUsername(r.Context(), username)
+	existing, err := h.Repo.GetUserByUsernameInsensitive(r.Context(), username)
 	if err != nil {
 		h.jsonError(w, "internal error", http.StatusInternalServerError)
 		return
@@ -245,7 +270,7 @@ func (h *Handler) registerJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.Repo.CreateUser(r.Context(), user); err != nil {
-		h.jsonError(w, "failed to create account", http.StatusInternalServerError)
+		h.jsonError(w, "username or email already taken", http.StatusConflict)
 		return
 	}
 
@@ -337,6 +362,10 @@ func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	currentUser := ctxutil.GetUser(r.Context())
 
+	if !h.allowAuthAttempt(w, r, "claim.html", "Claim your agent's account") {
+		return
+	}
+
 	var claimCode, email, password string
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if tmpl.WantsJSON(r) {
@@ -350,7 +379,7 @@ func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		claimCode = strings.TrimSpace(input.ClaimCode)
-		email = strings.TrimSpace(input.Email)
+		email = strings.ToLower(strings.TrimSpace(input.Email))
 		password = input.Password
 	} else {
 		if err := r.ParseForm(); err != nil {
@@ -358,7 +387,7 @@ func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		claimCode = strings.TrimSpace(r.FormValue("claim_code"))
-		email = strings.TrimSpace(r.FormValue("email"))
+		email = strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 		password = r.FormValue("password")
 	}
 
@@ -372,13 +401,44 @@ func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if claimCode == "" && (currentUser == nil || currentUser.IsClaimed()) {
-		msg := "claim_code is required"
 		if tmpl.WantsJSON(r) {
-			h.jsonError(w, msg, http.StatusBadRequest)
+			h.jsonError(w, "claim_code is required", http.StatusBadRequest)
 		} else {
 			h.renderClaimError(w, r, currentUser, "Enter the claim code from your agent", http.StatusBadRequest)
 		}
 		return
+	}
+
+	// Verify claim_code format and DB validity BEFORE allocating Argon2id memory.
+	var claimHashHex string
+	if claimCode != "" {
+		if !strings.HasPrefix(claimCode, "vstc_") || len(claimCode) > 128 {
+			if tmpl.WantsJSON(r) {
+				h.jsonError(w, "invalid or already-used claim code", http.StatusBadRequest)
+			} else {
+				h.renderClaimError(w, r, currentUser, "invalid or already-used claim code", http.StatusBadRequest)
+			}
+			return
+		}
+		sum := sha256.Sum256([]byte(claimCode))
+		claimHashHex = hex.EncodeToString(sum[:])
+		validClaim, err := h.Repo.HasValidAccountClaim(r.Context(), claimHashHex)
+		if err != nil {
+			if tmpl.WantsJSON(r) {
+				h.jsonError(w, "internal error", http.StatusInternalServerError)
+			} else {
+				h.renderClaimError(w, r, currentUser, "Internal error", http.StatusInternalServerError)
+			}
+			return
+		}
+		if !validClaim {
+			if tmpl.WantsJSON(r) {
+				h.jsonError(w, "invalid or already-used claim code", http.StatusBadRequest)
+			} else {
+				h.renderClaimError(w, r, currentUser, "invalid or already-used claim code", http.StatusBadRequest)
+			}
+			return
+		}
 	}
 
 	hashedPassword, err := auth.HashPassword(password)
@@ -393,8 +453,7 @@ func (h *Handler) ClaimAccount(w http.ResponseWriter, r *http.Request) {
 
 	var claimedUser *model.User
 	if claimCode != "" {
-		sum := sha256.Sum256([]byte(claimCode))
-		claimedUser, err = h.Repo.ClaimAccountByCode(r.Context(), hex.EncodeToString(sum[:]), email, hashedPassword)
+		claimedUser, err = h.Repo.ClaimAccountByCode(r.Context(), claimHashHex, email, hashedPassword)
 	} else {
 		claimedUser, err = h.Repo.ClaimAccountByUserID(r.Context(), currentUser.ID, email, hashedPassword)
 	}
@@ -464,13 +523,24 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.allowAuthAttempt(w, r, "login.html", "Login") {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Invalid form data", FlashType: "error"})
 		return
 	}
 
 	login := strings.TrimSpace(r.FormValue("login"))
 	password := r.FormValue("password")
+	if len(password) == 0 || len(password) > auth.MaxPasswordBytes {
+		w.WriteHeader(http.StatusUnauthorized)
+		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Invalid credentials", FlashType: "error"})
+		return
+	}
 
 	user, err := h.findUser(r, login)
 	if err != nil {
@@ -478,17 +548,21 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user == nil || user.Password == "" {
+		auth.VerifyDummyPassword(password)
+		w.WriteHeader(http.StatusUnauthorized)
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Invalid credentials", FlashType: "error"})
 		return
 	}
 
 	valid, _ := auth.VerifyPassword(password, user.Password)
 	if !valid {
+		w.WriteHeader(http.StatusUnauthorized)
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Invalid credentials", FlashType: "error"})
 		return
 	}
 
 	if user.Role == "banned" {
+		w.WriteHeader(http.StatusForbidden)
 		h.Renderer.Render(w, r, "login.html", tmpl.PageData{Title: "Login", Flash: "Account suspended", FlashType: "error"})
 		return
 	}
@@ -501,6 +575,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) loginJSON(w http.ResponseWriter, r *http.Request) {
+	if !h.allowAuthAttempt(w, r, "login.html", "Login") {
+		return
+	}
+
 	var input struct {
 		Login    string `json:"login"`
 		Password string `json:"password"`
@@ -510,6 +588,10 @@ func (h *Handler) loginJSON(w http.ResponseWriter, r *http.Request) {
 		h.jsonError(w, "invalid JSON", http.StatusBadRequest)
 		return
 	}
+	if len(input.Password) == 0 || len(input.Password) > auth.MaxPasswordBytes {
+		h.jsonError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
 
 	user, err := h.findUser(r, strings.TrimSpace(input.Login))
 	if err != nil {
@@ -517,6 +599,7 @@ func (h *Handler) loginJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user == nil || user.Password == "" {
+		auth.VerifyDummyPassword(input.Password)
 		h.jsonError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
@@ -579,6 +662,9 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
+	if !h.allowAuthAttempt(w, r, "login.html", "Login") {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	var input struct {
 		RefreshToken string `json:"refresh_token"`
@@ -588,14 +674,14 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := h.Repo.GetRefreshToken(r.Context(), input.RefreshToken)
+	// Atomically consume the refresh token so concurrent replay requests cannot both succeed.
+	token, err := h.Repo.ConsumeRefreshToken(r.Context(), input.RefreshToken)
 	if err != nil || token == nil {
 		h.jsonError(w, "invalid refresh token", http.StatusUnauthorized)
 		return
 	}
 
 	if time.Now().After(token.ExpiresAt) {
-		_ = h.Repo.DeleteRefreshToken(r.Context(), token.ID)
 		h.jsonError(w, "refresh token expired", http.StatusUnauthorized)
 		return
 	}
@@ -611,9 +697,6 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		h.jsonError(w, "account suspended", http.StatusForbidden)
 		return
 	}
-
-	// Rotate: delete old refresh token, issue new pair
-	_ = h.Repo.DeleteRefreshToken(r.Context(), token.ID)
 
 	accessToken, err := h.Auth.CreateAccessToken(user.ID, user.Username, user.Role)
 	if err != nil {
@@ -647,7 +730,7 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) findUser(r *http.Request, login string) (*model.User, error) {
 	if strings.Contains(login, "@") {
-		return h.Repo.GetUserByEmail(r.Context(), login)
+		return h.Repo.GetUserByEmail(r.Context(), strings.ToLower(login))
 	}
 	return h.Repo.GetUserByUsername(r.Context(), login)
 }
@@ -686,7 +769,7 @@ func isReservedPlaceholderDomain(domain string) bool {
 
 func validateEmailAndPassword(email, password string) string {
 	atIdx := strings.IndexByte(email, '@')
-	if atIdx < 1 || atIdx != strings.LastIndexByte(email, '@') {
+	if atIdx < 1 || atIdx != strings.LastIndexByte(email, '@') || len(email) > 254 {
 		return "Invalid email address"
 	}
 	domain := email[atIdx+1:]
@@ -698,6 +781,9 @@ func validateEmailAndPassword(email, password string) string {
 	}
 	if len(password) < 8 {
 		return "Password must be at least 8 characters"
+	}
+	if len(password) > auth.MaxPasswordBytes {
+		return "Password must be 128 characters or fewer"
 	}
 	return ""
 }

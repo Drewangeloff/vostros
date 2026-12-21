@@ -9,6 +9,7 @@ import (
 )
 
 func (h *Handler) ShowSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	user := ctxutil.GetUser(r.Context())
 	if user == nil {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -22,13 +23,16 @@ func (h *Handler) ShowSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	user := ctxutil.GetUser(r.Context())
 	if user == nil {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		h.Renderer.Render(w, r, "settings.html", tmpl.PageData{
 			Title: "Settings", User: user, Data: user,
 			Flash: "Invalid form data", FlashType: "error",
@@ -42,17 +46,15 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if displayName == "" {
 		displayName = user.Username
 	}
-	if len(displayName) > 50 {
+	if errMsg, forbidden := h.validateProfileFields("", displayName, bio); errMsg != "" {
+		if forbidden {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		h.Renderer.Render(w, r, "settings.html", tmpl.PageData{
 			Title: "Settings", User: user, Data: user,
-			Flash: "Display name must be under 50 characters", FlashType: "error",
-		})
-		return
-	}
-	if len(bio) > 160 {
-		h.Renderer.Render(w, r, "settings.html", tmpl.PageData{
-			Title: "Settings", User: user, Data: user,
-			Flash: "Bio must be under 160 characters", FlashType: "error",
+			Flash: errMsg, FlashType: "error",
 		})
 		return
 	}

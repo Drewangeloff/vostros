@@ -30,6 +30,22 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	}
 }
 
+func TestPasswordBoundsAndLegacyCompatibility(t *testing.T) {
+	tooLong := make([]byte, MaxPasswordBytes+1)
+	for i := range tooLong {
+		tooLong[i] = 'a'
+	}
+	if _, err := HashPassword(string(tooLong)); err == nil {
+		t.Fatal("expected overlong password to fail HashPassword")
+	}
+	// Reject excessive memory parameters in forged PHC strings
+	if _, err := VerifyPassword("validpass123", "$argon2id$v=19$m=4194304,t=1,p=4$c29tZXNhbHQxMjM0NTY3OA$c29tZWhhc2gxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ"); err == nil {
+		t.Fatal("expected excessive memory parameter to be rejected")
+	}
+	// Ensure VerifyDummyPassword runs cleanly on overlong inputs
+	VerifyDummyPassword(string(tooLong))
+}
+
 func TestCreateAndValidateToken(t *testing.T) {
 	svc := NewService("test-secret-key")
 

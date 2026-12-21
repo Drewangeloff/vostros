@@ -58,11 +58,28 @@ func (r *PostgresRepo) GetUserByUsername(ctx context.Context, username string) (
 	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE username = $1`, username))
 }
 
+func (r *PostgresRepo) GetUserByUsernameInsensitive(ctx context.Context, username string) (*model.User, error) {
+	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1`, username))
+}
+
 func (r *PostgresRepo) GetUserByEmail(ctx context.Context, email string) (*model.User, error) {
-	if strings.TrimSpace(email) == "" {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
 		return nil, nil
 	}
-	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE email = $1 AND email <> ''`, email))
+	return r.scanUser(r.pool.QueryRow(ctx, `SELECT id, username, email, password, display_name, bio, avatar_url, role, created_at, updated_at FROM users WHERE LOWER(email) = $1 AND email <> '' LIMIT 1`, email))
+}
+
+func (r *PostgresRepo) HasValidAccountClaim(ctx context.Context, tokenHash string) (bool, error) {
+	var valid bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM account_claims ac
+			JOIN users u ON u.id = ac.user_id
+			WHERE ac.token_hash = $1 AND ac.claimed_at IS NULL AND u.email = ''
+		)
+	`, tokenHash).Scan(&valid)
+	return valid, err
 }
 
 func (r *PostgresRepo) CreateAccountClaim(ctx context.Context, userID, tokenHash string, createdAt time.Time) error {
@@ -120,8 +137,9 @@ func (r *PostgresRepo) claimUserTx(ctx context.Context, tx pgx.Tx, userID, email
 	if u.Email != "" {
 		return nil, ErrAccountAlreadyClaimed
 	}
+	email = strings.ToLower(strings.TrimSpace(email))
 	var emailInUse bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND email <> '')`, email).Scan(&emailInUse); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(email) = $1 AND email <> '')`, email).Scan(&emailInUse); err != nil {
 		return nil, err
 	}
 	if emailInUse {
@@ -559,6 +577,7 @@ func (r *PostgresRepo) FailOutboxEvent(ctx context.Context, id int64) error {
 // --- Auth tokens ---
 
 func (r *PostgresRepo) CreateRefreshToken(ctx context.Context, token *model.RefreshToken) error {
+	_, _ = r.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at < NOW()`, token.UserID)
 	_, err := r.pool.Exec(ctx, `INSERT INTO refresh_tokens (id, user_id, expires_at) VALUES ($1, $2, $3)`, token.ID, token.UserID, token.ExpiresAt)
 	return err
 }
@@ -567,6 +586,20 @@ func (r *PostgresRepo) GetRefreshToken(ctx context.Context, tokenID string) (*mo
 	t := &model.RefreshToken{}
 	err := r.pool.QueryRow(ctx, `SELECT id, user_id, expires_at, created_at FROM refresh_tokens WHERE id = $1`, tokenID).
 		Scan(&t.ID, &t.UserID, &t.ExpiresAt, &t.CreatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	return t, err
+}
+
+// ConsumeRefreshToken atomically deletes and returns a single refresh token so concurrent
+// replay requests cannot mint multiple token pairs from the same refresh token.
+func (r *PostgresRepo) ConsumeRefreshToken(ctx context.Context, tokenID string) (*model.RefreshToken, error) {
+	t := &model.RefreshToken{}
+	err := r.pool.QueryRow(ctx, `
+		DELETE FROM refresh_tokens WHERE id = $1
+		RETURNING id, user_id, expires_at, created_at
+	`, tokenID).Scan(&t.ID, &t.UserID, &t.ExpiresAt, &t.CreatedAt)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}

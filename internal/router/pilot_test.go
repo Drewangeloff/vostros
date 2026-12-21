@@ -15,14 +15,18 @@ func TestPilotRoutes(t *testing.T) {
 			}
 		}
 		w.Header().Set("Set-Cookie", "unwanted=true")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", "text/plain")
 		io.WriteString(w, r.URL.RequestURI())
 	}))
 	defer upstream.Close()
-	mux := http.NewServeMux()
-	handler := newPilotHandler(upstream.URL)
-	mux.Handle("GET /pilot", handler)
-	mux.Handle("GET /pilot/", handler)
+	mux := securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner := http.NewServeMux()
+		handler := newPilotHandler(upstream.URL)
+		inner.Handle("GET /pilot", handler)
+		inner.Handle("GET /pilot/", handler)
+		inner.ServeHTTP(w, r)
+	}))
 	for _, test := range []struct {
 		path, expected string
 		status         int
@@ -45,6 +49,14 @@ func TestPilotRoutes(t *testing.T) {
 			}
 			if w.Header().Get("X-Robots-Tag") != "noindex, nofollow, noarchive" {
 				t.Fatal("missing noindex")
+			}
+			for _, single := range []string{"X-Robots-Tag", "Referrer-Policy", "X-Content-Type-Options"} {
+				if vals := w.Header().Values(single); len(vals) != 1 {
+					t.Fatalf("duplicate or missing %s header: %v", single, vals)
+				}
+			}
+			if w.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("unexpected Referrer-Policy: %q", w.Header().Get("Referrer-Policy"))
 			}
 			if w.Header().Get("Set-Cookie") != "" {
 				t.Fatal("upstream cookie leaked")

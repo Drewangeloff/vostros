@@ -81,6 +81,7 @@ func (h *Handler) Global(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HTMXTimeline(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	user := ctxutil.GetUser(r.Context())
 	if user == nil {
 		w.WriteHeader(http.StatusUnauthorized)

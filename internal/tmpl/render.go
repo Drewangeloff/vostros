@@ -81,6 +81,9 @@ func New(templateFS embed.FS, devMode bool) *Renderer {
 }
 
 func (r *Renderer) Render(w http.ResponseWriter, req *http.Request, page string, data PageData) {
+	if data.User != nil && w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	if WantsJSON(req) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(data.Data)

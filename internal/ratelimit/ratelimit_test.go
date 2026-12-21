@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,7 +18,6 @@ func TestLimiter_Allow(t *testing.T) {
 	if l.Allow("key1") {
 		t.Fatal("4th request should be rate limited")
 	}
-	// Different key should still be allowed
 	if !l.Allow("key2") {
 		t.Fatal("different key should be allowed")
 	}
@@ -37,12 +37,26 @@ func TestLimiter_WindowReset(t *testing.T) {
 	}
 }
 
-func TestClientIP_FirstXFF(t *testing.T) {
+func TestLimiter_BoundedMaxEntries(t *testing.T) {
+	l := New(2, time.Hour)
+	l.maxEntries = 10
+	for i := 0; i < 25; i++ {
+		l.Allow(fmt.Sprintf("198.51.100.%d", i))
+	}
+	l.mu.Lock()
+	n := len(l.entries)
+	l.mu.Unlock()
+	if n > 10 {
+		t.Fatalf("entries exceeded cap: got %d, max 10", n)
+	}
+}
+
+func TestClientIP_RightmostValidXFF(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
-	r.Header.Set("X-Forwarded-For", "1.2.3.4, 10.0.0.1, 10.0.0.2")
+	r.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.7")
 	ip := clientIP(r)
-	if ip != "1.2.3.4" {
-		t.Fatalf("expected 1.2.3.4, got %s", ip)
+	if ip != "203.0.113.7" {
+		t.Fatalf("expected rightmost GFE IP 203.0.113.7, got %s", ip)
 	}
 }
 
@@ -64,13 +78,21 @@ func TestClientIP_NoXFF(t *testing.T) {
 	}
 }
 
-func TestClientIP_SpoofedXFF(t *testing.T) {
-	// Attacker appends values — only the first (set by LB) should be used
+func TestClientIP_SpoofedLeadingXFFIgnored(t *testing.T) {
+	// Client injects spoofed leading XFF values; GFE appends the real client IP last.
 	r := httptest.NewRequest("GET", "/", nil)
-	r.Header.Set("X-Forwarded-For", "1.2.3.4, spoofed-value")
+	r.Header.Set("X-Forwarded-For", "spoofed-value, 10.9.8.7, 1.2.3.4")
 	ip := clientIP(r)
 	if ip != "1.2.3.4" {
 		t.Fatalf("expected 1.2.3.4, got %s", ip)
+	}
+
+	// Malformed-only XFF falls back safely to RemoteAddr.
+	r2 := httptest.NewRequest("GET", "/", nil)
+	r2.RemoteAddr = "192.0.2.55:443"
+	r2.Header.Set("X-Forwarded-For", "not-an-ip")
+	if got := clientIP(r2); got != "192.0.2.55" {
+		t.Fatalf("expected fallback 192.0.2.55, got %s", got)
 	}
 }
 
@@ -80,7 +102,6 @@ func TestMiddleware_Returns429(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// First request passes
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "10.0.0.1:1234"
 	w := httptest.NewRecorder()
@@ -89,7 +110,6 @@ func TestMiddleware_Returns429(t *testing.T) {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
 
-	// Second request blocked
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusTooManyRequests {

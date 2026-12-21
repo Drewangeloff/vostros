@@ -26,19 +26,23 @@ func newPilotHandler(origin string) http.Handler {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			r.Header.Del("Set-Cookie")
+			// Avoid duplicating headers already set by outer Vostros securityHeaders middleware.
+			r.Header.Del("X-Content-Type-Options")
 			r.Header.Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 			r.Header.Set("Referrer-Policy", "no-referrer")
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			http.Error(w, "Study app temporarily unavailable. Please try again.", http.StatusBadGateway)
 		},
 	}
 	assets := http.StripPrefix("/pilot", proxy)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
-		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.URL.Path == "/pilot" {
+			w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			destination := "/pilot/"
 			if r.URL.RawQuery != "" {
 				destination += "?" + r.URL.RawQuery
@@ -46,6 +50,8 @@ func newPilotHandler(origin string) http.Handler {
 			http.Redirect(w, r, destination, http.StatusPermanentRedirect)
 			return
 		}
+		// Clear outer Referrer-Policy so ReverseProxy sets exactly one no-referrer header.
+		w.Header().Del("Referrer-Policy")
 		assets.ServeHTTP(w, r)
 	})
 }
