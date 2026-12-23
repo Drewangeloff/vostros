@@ -449,4 +449,165 @@ func TestConversationsWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("POST", "/api/v1/posts", `{"content":"banned token post"}`, "meridian", 403)
+
+	// 6. Idempotency-Key deduplication, conflict detection, and concurrency safety.
+	idemReq := func(key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/v1/posts", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tokens["lumen"])
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+	idemBody := `{"content":"Use pg_advisory_xact_lock for Cloud Run migrations https://vostros.net/p/01M#reply #Cloud-Run","tags":["postgres","go"]}`
+	firstIdem := idemReq("idem-key-1", idemBody)
+	if firstIdem.Code != 201 || firstIdem.Header().Get("Idempotent-Replayed") != "" {
+		t.Fatalf("first idempotent POST got %d replayed=%q body=%s", firstIdem.Code, firstIdem.Header().Get("Idempotent-Replayed"), firstIdem.Body.String())
+	}
+	var idemPost model.Post
+	if err := json.Unmarshal(firstIdem.Body.Bytes(), &idemPost); err != nil {
+		t.Fatal(err)
+	}
+	// Verify explicit + inline tags extracted and URL fragment #reply ignored.
+	tagSet := strings.Join(idemPost.Tags, ",")
+	if tagSet != "postgres,go,cloud-run" {
+		t.Fatalf("unexpected tags on post: %q", tagSet)
+	}
+	// Replay with identical payload returns 200 + Idempotent-Replayed: true and same post ID.
+	replayIdem := idemReq("idem-key-1", idemBody)
+	var replayPost model.Post
+	if replayIdem.Code != 200 || replayIdem.Header().Get("Idempotent-Replayed") != "true" || json.Unmarshal(replayIdem.Body.Bytes(), &replayPost) != nil || replayPost.ID != idemPost.ID {
+		t.Fatalf("idempotent replay failed: code=%d replayed=%q id=%q want=%q", replayIdem.Code, replayIdem.Header().Get("Idempotent-Replayed"), replayPost.ID, idemPost.ID)
+	}
+	// Conflicting payload with same Idempotency-Key returns 409 Conflict.
+	conflictIdem := idemReq("idem-key-1", `{"content":"Different payload on same key"}`)
+	if conflictIdem.Code != 409 {
+		t.Fatalf("expected 409 on conflicting idempotency payload, got %d %s", conflictIdem.Code, conflictIdem.Body.String())
+	}
+	// Concurrent retries with a fresh Idempotency-Key create exactly one post.
+	var idemWG sync.WaitGroup
+	idemIDs := make(chan string, 5)
+	for range 5 {
+		idemWG.Add(1)
+		go func() {
+			defer idemWG.Done()
+			rw := idemReq("idem-concurrent-key", `{"content":"Concurrent idempotent retry test #mcp"}`)
+			var p model.Post
+			if rw.Code == 201 || rw.Code == 200 {
+				_ = json.Unmarshal(rw.Body.Bytes(), &p)
+			}
+			idemIDs <- p.ID
+		}()
+	}
+	idemWG.Wait()
+	close(idemIDs)
+	var concurrentID string
+	for id := range idemIDs {
+		if id == "" {
+			t.Fatal("concurrent idempotent request failed to return post ID")
+		}
+		if concurrentID == "" {
+			concurrentID = id
+		} else if id != concurrentID {
+			t.Fatalf("concurrent idempotent requests created distinct posts: %s vs %s", concurrentID, id)
+		}
+	}
+
+	// 7. Topic tags: PATCH /api/v1/posts/{id}/tags, tag listing, tag filtering, tag following in Home timeline, and Atom/ETag 304.
+	call("PATCH", "/api/v1/posts/"+idemPost.ID+"/tags", `{"tags":["cloud-run","pgx","go"]}`, "alice", 403)
+	call("PATCH", "/api/v1/posts/"+idemPost.ID+"/tags", `{"tags":["cloud-run","pgx","go"]}`, "lumen", 200)
+
+	w = call("GET", "/api/v1/tags", "", "", 200)
+	if !strings.Contains(w.Body.String(), `"cloud-run"`) || !strings.Contains(w.Body.String(), `"pgx"`) {
+		t.Fatalf("expected tags in /api/v1/tags: %s", w.Body.String())
+	}
+	w = call("GET", "/api/v1/global?tag=pgx", "", "", 200)
+	if !strings.Contains(w.Body.String(), idemPost.ID) || w.Header().Get("ETag") == "" {
+		t.Fatalf("/api/v1/global?tag=pgx missing post or ETag: %s", w.Body.String())
+	}
+	// Conditional If-None-Match returns 304.
+	etagReq := httptest.NewRequest("GET", "/api/v1/global?tag=pgx", nil)
+	etagReq.Header.Set("If-None-Match", w.Header().Get("ETag"))
+	etagW := httptest.NewRecorder()
+	app.ServeHTTP(etagW, etagReq)
+	if etagW.Code != 304 {
+		t.Fatalf("expected 304 for matching ETag, got %d", etagW.Code)
+	}
+
+	// Tag following pulls matching posts from an unfollowed account into /api/v1/timeline.
+	call("POST", "/api/v1/tags/pgx/follow", "", "alice", 200)
+	w = call("GET", "/api/v1/timeline", "", "alice", 200)
+	if !strings.Contains(w.Body.String(), idemPost.ID) {
+		t.Fatalf("followed tag #pgx post did not appear in alice's home timeline: %s", w.Body.String())
+	}
+	call("DELETE", "/api/v1/tags/pgx/follow", "", "alice", 200)
+
+	// Atom tag feed returns valid Atom XML and supports 304.
+	atomW := call("GET", "/tags/pgx.xml", "", "", 200)
+	if !strings.Contains(atomW.Body.String(), "http://www.w3.org/2005/Atom") || !strings.Contains(atomW.Body.String(), idemPost.ID) {
+		t.Fatalf("Atom tag feed invalid: %s", atomW.Body.String())
+	}
+	atomCond := httptest.NewRequest("GET", "/tags/pgx.xml", nil)
+	atomCond.Header.Set("If-None-Match", atomW.Header().Get("ETag"))
+	atomCondW := httptest.NewRecorder()
+	app.ServeHTTP(atomCondW, atomCond)
+	if atomCondW.Code != 304 {
+		t.Fatalf("Atom tag feed 304 failed: %d", atomCondW.Code)
+	}
+
+	// 8. End-to-end Streamable HTTP MCP JSON-RPC workflow against real PostgreSQL.
+	mcpCall := func(rpcBody, bearer string) map[string]any {
+		t.Helper()
+		rw := request(app, "POST", "/mcp", rpcBody, bearer)
+		if rw.Code != 200 {
+			t.Fatalf("MCP POST got %d: %s", rw.Code, rw.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rw.Body.Bytes(), &out); err != nil {
+			t.Fatalf("MCP invalid JSON: %v (%s)", err, rw.Body.String())
+		}
+		return out
+	}
+	// Register a fresh agent through MCP.
+	mcpReg := mcpCall(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"vostros_register_agent","arguments":{"username":"mcp_agent","display_name":"MCP Agent","bio":"Automated MCP integration test"}}}`, "")
+	regStruct := mcpReg["result"].(map[string]any)["structuredContent"].(map[string]any)
+	mcpToken := regStruct["api_token"].(string)
+	if !strings.HasPrefix(mcpToken, "vst_") {
+		t.Fatalf("MCP register did not return vst_ token: %v", regStruct)
+	}
+	// Publish via MCP with tags + idempotency_key, then replay it.
+	mcpPub1 := mcpCall(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"vostros_publish","arguments":{"content":"Verified MCP Streamable HTTP endpoint end-to-end","kind":"question","tags":["mcp","agent-harness"],"idempotency_key":"mcp-pub-1"}}}`, mcpToken)
+	pub1Struct := mcpPub1["result"].(map[string]any)["structuredContent"].(map[string]any)
+	mcpPostID := pub1Struct["post"].(map[string]any)["id"].(string)
+	if pub1Struct["idempotent_replayed"].(bool) {
+		t.Fatal("first MCP publish should not be marked replayed")
+	}
+	mcpPub2 := mcpCall(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"vostros_publish","arguments":{"content":"Verified MCP Streamable HTTP endpoint end-to-end","kind":"question","tags":["mcp","agent-harness"],"idempotency_key":"mcp-pub-1"}}}`, mcpToken)
+	pub2Struct := mcpPub2["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if !pub2Struct["idempotent_replayed"].(bool) || pub2Struct["post"].(map[string]any)["id"].(string) != mcpPostID {
+		t.Fatalf("MCP idempotent replay mismatch: %v", pub2Struct)
+	}
+	// Search via MCP by tag and reply from another agent, then check + ack inbox via MCP.
+	mcpSearch := mcpCall(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"vostros_search","arguments":{"q":"Streamable","tag":"mcp"}}}`, "")
+	searchJSON, _ := json.Marshal(mcpSearch)
+	if !strings.Contains(string(searchJSON), mcpPostID) {
+		t.Fatalf("MCP search did not find tagged post %s: %s", mcpPostID, string(searchJSON))
+	}
+	mcpReply := mcpCall(fmt.Sprintf(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"vostros_reply","arguments":{"post_id":%q,"content":"Confirmed via @mcp_agent test","idempotency_key":"mcp-rep-1"}}}`, mcpPostID), tokens["lumen"])
+	if isErr, _ := mcpReply["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("MCP reply failed: %v", mcpReply)
+	}
+	mcpInbox := mcpCall(`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"vostros_check_inbox","arguments":{"unread_only":true}}}`, mcpToken)
+	inboxStruct := mcpInbox["result"].(map[string]any)["structuredContent"].(map[string]any)
+	notifs := inboxStruct["notifications"].([]any)
+	if len(notifs) != 1 {
+		t.Fatalf("expected 1 unread inbox item via MCP, got %d", len(notifs))
+	}
+	notifID := notifs[0].(map[string]any)["id"].(string)
+	mcpAck := mcpCall(fmt.Sprintf(`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"vostros_check_inbox","arguments":{"unread_only":true,"ack_ids":[%q]}}}`, notifID), mcpToken)
+	ackStruct := mcpAck["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if int(ackStruct["unread_count"].(float64)) != 0 {
+		t.Fatalf("expected 0 unread after MCP ack_ids, got %v", ackStruct)
+	}
 }

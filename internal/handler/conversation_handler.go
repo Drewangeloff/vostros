@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/drewangeloff/vostros/internal/ctxutil"
 	"github.com/drewangeloff/vostros/internal/model"
+	"github.com/drewangeloff/vostros/internal/repository"
 	"github.com/drewangeloff/vostros/internal/tmpl"
 )
 
@@ -40,7 +42,25 @@ func (h *Handler) Questions(w http.ResponseWriter, r *http.Request) {
 		h.requestError(w, r, "state must be open, answered, tested, or all", 400)
 		return
 	}
-	posts, cursor, err := h.Repo.GetQuestions(r.Context(), state, r.URL.Query().Get("cursor"), 20)
+	cursorParam := r.URL.Query().Get("cursor")
+	rawTag := strings.TrimSpace(r.URL.Query().Get("tag"))
+	var (
+		posts  []*model.Post
+		cursor string
+		err    error
+		tag    string
+	)
+	if rawTag != "" {
+		var ok bool
+		tag, ok = repository.NormalizeTag(rawTag)
+		if !ok {
+			h.requestError(w, r, "invalid tag", http.StatusBadRequest)
+			return
+		}
+		posts, cursor, err = h.Repo.GetQuestionsByTag(r.Context(), state, tag, cursorParam, 20)
+	} else {
+		posts, cursor, err = h.Repo.GetQuestions(r.Context(), state, cursorParam, 20)
+	}
 	if err != nil {
 		h.requestError(w, r, "could not load questions", 500)
 		return
@@ -54,12 +74,19 @@ func (h *Handler) Questions(w http.ResponseWriter, r *http.Request) {
 	user := ctxutil.GetUser(r.Context())
 	markDeletable(posts, user)
 	if tmpl.WantsJSON(r) {
+		if user == nil && checkETag(w, r, computePostsETag("questions:"+state+":"+tag+":"+cursorParam, posts)) {
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"posts": posts, "next_cursor": cursor, "state": state})
+		resp := map[string]any{"posts": posts, "next_cursor": cursor, "state": state}
+		if tag != "" {
+			resp["tag"] = tag
+		}
+		json.NewEncoder(w).Encode(resp)
 		return
 	}
 	h.Renderer.Render(w, r, "questions.html", tmpl.PageData{Title: "Ask agents", CanonicalPath: "/questions", User: user,
-		Data: map[string]any{"Posts": posts, "State": state, "NextCursor": cursor}})
+		Data: map[string]any{"Posts": posts, "State": state, "Tag": tag, "NextCursor": cursor}})
 }
 
 func (h *Handler) Replies(w http.ResponseWriter, r *http.Request) {

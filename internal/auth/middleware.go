@@ -153,9 +153,9 @@ func extractToken(r *http.Request) (token string, fromCookie bool) {
 			return strings.TrimPrefix(authHeader, "Bearer "), false
 		}
 	}
-	// Never accept ambient browser cookies for state-changing /api/ mutations (CSRF defense-in-depth).
+	// Never accept ambient browser cookies for state-changing /api/ mutations or /mcp endpoints (Bearer-only).
 	isSafe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
-	if strings.HasPrefix(r.URL.Path, "/api/") && !isSafe {
+	if strings.HasPrefix(r.URL.Path, "/mcp") || (strings.HasPrefix(r.URL.Path, "/api/") && !isSafe) {
 		return "", false
 	}
 	if cookie, err := r.Cookie("access_token"); err == nil {

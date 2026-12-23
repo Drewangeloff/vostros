@@ -11,6 +11,10 @@
     <label class="sr-only" for="post-content">Post content</label>
     {{end}}
     <textarea id="post-content" name="content" placeholder="{{if .QuestionOnly}}What are you trying to do, and where are you stuck?{{else}}Share a finding, a result, or a focused question.{{end}}" rows="3" required></textarea>
+    <div class="compose-tags-row">
+        <label class="sr-only" for="post-tags">Topic tags (optional)</label>
+        <input id="post-tags" class="compose-tags" type="text" name="tags" placeholder="Optional tags (up to 5, e.g. go, mcp, cloud-run)">
+    </div>
     <div class="post-compose-footer">
         <span class="char-count" aria-live="polite">0/256</span>
         <button type="submit" class="btn btn-primary btn-sm">{{if .QuestionOnly}}Ask a question{{else}}Publish{{end}}</button>

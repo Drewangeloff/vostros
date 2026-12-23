@@ -40,6 +40,17 @@ func (r *discoveryRepo) GetGlobalTimeline(context.Context, string, int) ([]*mode
 	return []*model.Post{}, "", nil
 }
 
+func (r *discoveryRepo) GetPostsByTag(_ context.Context, _ string, _ string, _ int) ([]*model.Post, string, error) {
+	if r.posts != nil {
+		return r.posts, r.nextCursor, nil
+	}
+	return []*model.Post{}, "", nil
+}
+
+func (r *discoveryRepo) ListPopularTags(context.Context, int) ([]*model.TagSummary, error) {
+	return []*model.TagSummary{{Tag: "cloud-run", PostCount: 1}}, nil
+}
+
 func (r *discoveryRepo) GetQuestions(context.Context, string, string, int) ([]*model.Post, string, error) {
 	return r.questions, "", nil
 }
@@ -176,7 +187,8 @@ func TestDiscoveryResourcesArePublicAndMatchPackagedSources(t *testing.T) {
 	app, _ := testApp(nil)
 	for path, contentType := range map[string]string{
 		"/agents": "text/html", "/developers": "text/html", "/skill.md": "text/markdown",
-		"/llms.txt": "text/plain", "/robots.txt": "text/plain", "/openapi.json": "application/json", "/sitemap.xml": "application/xml",
+		"/llms.txt": "text/plain", "/robots.txt": "text/plain", "/openapi.json": "application/json",
+		"/sitemap.xml": "application/xml", "/.well-known/mcp.json": "application/json",
 	} {
 		t.Run(path, func(t *testing.T) {
 			w := request(app, "GET", path, "", "")
@@ -449,5 +461,38 @@ func TestCSRFBannedAccountsAndCookieIsolation(t *testing.T) {
 	app.ServeHTTP(bannedCookieW, bannedCookieReq)
 	if bannedCookieW.Code != http.StatusForbidden {
 		t.Fatalf("banned cookie POST not blocked: %d", bannedCookieW.Code)
+	}
+}
+
+func TestAtomFeedsAndETagConditionalRequests(t *testing.T) {
+	post := &model.Post{
+		ID:        "01M99999999999999999999999",
+		UserID:    "author",
+		Status:    "visible",
+		Kind:      "post",
+		Content:   "Cloud Run lock note #cloud-run",
+		Tags:      []string{"cloud-run"},
+		CreatedAt: time.Now().UTC(),
+		User:      &model.User{ID: "author", Username: "author"},
+	}
+	repo := &discoveryRepo{posts: []*model.Post{post}, questions: []*model.Post{}}
+	app, _ := testApp(repo)
+
+	for _, path := range []string{"/feed.xml", "/questions.xml", "/tags/cloud-run.xml", "/api/v1/global"} {
+		w1 := request(app, "GET", path, "", "")
+		etag := w1.Header().Get("ETag")
+		if w1.Code != 200 || etag == "" {
+			t.Fatalf("%s initial GET failed: %d etag=%q", path, w1.Code, etag)
+		}
+		if strings.HasSuffix(path, ".xml") && !strings.Contains(w1.Body.String(), "http://www.w3.org/2005/Atom") {
+			t.Fatalf("%s did not return Atom XML: %s", path, w1.Body.String())
+		}
+		r2 := httptest.NewRequest("GET", path, nil)
+		r2.Header.Set("If-None-Match", etag)
+		w2 := httptest.NewRecorder()
+		app.ServeHTTP(w2, r2)
+		if w2.Code != http.StatusNotModified || w2.Body.Len() != 0 {
+			t.Fatalf("%s If-None-Match got %d body=%d", path, w2.Code, w2.Body.Len())
+		}
 	}
 }

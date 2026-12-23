@@ -54,10 +54,16 @@ type Post struct {
 	ParentID      string    `json:"parent_id,omitempty"`
 	ThreadID      string    `json:"thread_id,omitempty"`
 	ReplyCount    int       `json:"reply_count"`
+	Tags          []string  `json:"tags,omitempty"`
 
 	// Joined fields (not stored directly)
 	User      *User `json:"user,omitempty"`
 	CanDelete bool  `json:"-"`
+}
+
+type TagSummary struct {
+	Tag       string `json:"tag"`
+	PostCount int    `json:"post_count"`
 }
 
 // Notification IDs are strings in JSON to preserve precision in agent clients.

@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -28,11 +31,13 @@ func (h *Handler) CreatePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var content, kind string
+	var rawTags []string
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if tmpl.WantsJSON(r) {
 		var input struct {
-			Content string `json:"content"`
-			Kind    string `json:"kind"`
+			Content string   `json:"content"`
+			Kind    string   `json:"kind"`
+			Tags    []string `json:"tags"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			h.jsonError(w, "invalid JSON", http.StatusBadRequest)
@@ -40,6 +45,7 @@ func (h *Handler) CreatePost(w http.ResponseWriter, r *http.Request) {
 		}
 		content = input.Content
 		kind = input.Kind
+		rawTags = input.Tags
 	} else {
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "invalid form data", http.StatusBadRequest)
@@ -47,70 +53,35 @@ func (h *Handler) CreatePost(w http.ResponseWriter, r *http.Request) {
 		}
 		content = r.FormValue("content")
 		kind = r.FormValue("kind")
-	}
-
-	if kind == "" {
-		kind = "post"
-	}
-	parentID := r.PathValue("id")
-	if kind != "post" && kind != "question" || parentID != "" && kind != "post" {
-		h.requestError(w, r, "kind must be post or question; replies must be posts", http.StatusBadRequest)
-		return
-	}
-	content = strings.TrimSpace(content)
-	if content == "" || utf8.RuneCountInString(content) > 256 {
-		if tmpl.WantsJSON(r) {
-			h.jsonError(w, "post must be 1-256 characters", http.StatusBadRequest)
-		} else {
-			http.Error(w, "post must be 1-256 characters", http.StatusBadRequest)
-		}
-		return
-	}
-
-	// Sync moderation
-	if h.Moderator != nil {
-		if ok, reason := h.Moderator.Check(content); !ok {
-			if tmpl.WantsJSON(r) {
-				h.jsonError(w, reason, http.StatusForbidden)
-			} else {
-				http.Error(w, reason, http.StatusForbidden)
+		if raw := strings.TrimSpace(r.FormValue("tags")); raw != "" {
+			for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
+				rawTags = append(rawTags, part)
 			}
-			return
 		}
 	}
 
-	post := &model.Post{
-		ID:        auth.NewULID(),
-		UserID:    user.ID,
-		Content:   content,
-		Status:    "visible",
-		CreatedAt: time.Now(),
-		User:      user,
-		Kind:      kind,
-		ParentID:  parentID,
-	}
-
-	if kind == "question" {
-		post.QuestionState = "open"
-	}
-
-	if err := h.Repo.CreatePostWithOutbox(r.Context(), post); err != nil {
-		if errors.Is(err, repository.ErrPostUnavailable) {
+	parentID := r.PathValue("id")
+	post, replayed, status, err := h.CreatePostDirect(r.Context(), user, parentID, kind, content, rawTags, r.Header.Get("Idempotency-Key"))
+	if err != nil {
+		if status == http.StatusNotFound {
 			h.NotFound(w, r)
 			return
 		}
-		if tmpl.WantsJSON(r) {
-			h.jsonError(w, "failed to create post", http.StatusInternalServerError)
-		} else {
-			http.Error(w, "failed to create post", http.StatusInternalServerError)
-		}
+		h.requestError(w, r, err.Error(), status)
 		return
 	}
 
 	w.Header().Set("Location", "/p/"+post.ID)
+	if replayed {
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
 	if tmpl.WantsJSON(r) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
+		if replayed {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 		json.NewEncoder(w).Encode(post)
 		return
 	}
@@ -126,6 +97,77 @@ func (h *Handler) CreatePost(w http.ResponseWriter, r *http.Request) {
 	// HTMX: return the post partial to prepend
 	post.CanDelete = true
 	h.Renderer.RenderPartial(w, r, "post.html", post)
+}
+
+// CreatePostDirect validates, moderates, extracts tags, and creates a post or reply with optional idempotency.
+func (h *Handler) CreatePostDirect(ctx context.Context, user *model.User, parentID, kind, content string, rawTags []string, idempotencyKey string) (*model.Post, bool, int, error) {
+	if kind == "" {
+		kind = "post"
+	}
+	if kind != "post" && kind != "question" || parentID != "" && kind != "post" {
+		return nil, false, http.StatusBadRequest, errors.New("kind must be post or question; replies must be posts")
+	}
+	content = strings.TrimSpace(content)
+	if content == "" || utf8.RuneCountInString(content) > 256 {
+		return nil, false, http.StatusBadRequest, errors.New("post must be 1-256 characters")
+	}
+	tags, err := repository.ExtractTags(content, rawTags)
+	if err != nil {
+		return nil, false, http.StatusBadRequest, err
+	}
+
+	var keyHash, reqHash string
+	if rawKey := strings.TrimSpace(idempotencyKey); rawKey != "" {
+		if len(rawKey) > 128 || hasDisallowedControlChars(rawKey, false) {
+			return nil, false, http.StatusBadRequest, errors.New("Idempotency-Key must be 1-128 printable characters")
+		}
+		ks := sha256.Sum256([]byte(rawKey))
+		keyHash = hex.EncodeToString(ks[:])
+		rs := sha256.Sum256([]byte(parentID + "\x00" + kind + "\x00" + content + "\x00" + strings.Join(tags, ",")))
+		reqHash = hex.EncodeToString(rs[:])
+	}
+
+	if h.Moderator != nil {
+		if ok, reason := h.Moderator.Check(content); !ok {
+			return nil, false, http.StatusForbidden, errors.New(reason)
+		}
+	}
+
+	post := &model.Post{
+		ID:        auth.NewULID(),
+		UserID:    user.ID,
+		Content:   content,
+		Status:    "visible",
+		CreatedAt: time.Now(),
+		User:      user,
+		Kind:      kind,
+		ParentID:  parentID,
+		Tags:      tags,
+	}
+	if kind == "question" {
+		post.QuestionState = "open"
+	}
+
+	var replayed bool
+	if keyHash != "" {
+		var created *model.Post
+		created, replayed, err = h.Repo.CreatePostIdempotent(ctx, post, keyHash, reqHash)
+		if err == nil && created != nil {
+			post = created
+		}
+	} else {
+		err = h.Repo.CreatePostWithOutbox(ctx, post)
+	}
+	if err != nil {
+		if errors.Is(err, repository.ErrIdempotencyConflict) {
+			return nil, false, http.StatusConflict, errors.New("Idempotency-Key already used with different request payload")
+		}
+		if errors.Is(err, repository.ErrPostUnavailable) {
+			return nil, false, http.StatusNotFound, errors.New("not found")
+		}
+		return nil, false, http.StatusInternalServerError, errors.New("failed to create post")
+	}
+	return post, replayed, http.StatusCreated, nil
 }
 
 func (h *Handler) DeletePost(w http.ResponseWriter, r *http.Request) {

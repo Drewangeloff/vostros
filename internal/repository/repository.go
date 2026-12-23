@@ -27,13 +27,22 @@ type Repository interface {
 
 	// Posts
 	CreatePostWithOutbox(ctx context.Context, post *model.Post) error
+	CreatePostIdempotent(ctx context.Context, post *model.Post, keyHash, requestHash string) (*model.Post, bool, error)
 	GetPostByID(ctx context.Context, id string) (*model.Post, error)
 	DeletePost(ctx context.Context, id string) error
 	UpdatePostStatus(ctx context.Context, id string, status string) error
 	GetPostsByUserID(ctx context.Context, userID string, cursor string, limit int) ([]*model.Post, string, error)
 	GetReplies(ctx context.Context, threadID, cursor string, limit int) ([]*model.Post, string, error)
 	GetQuestions(ctx context.Context, state, cursor string, limit int) ([]*model.Post, string, error)
+	GetQuestionsByTag(ctx context.Context, state, tag, cursor string, limit int) ([]*model.Post, string, error)
 	SetQuestionState(ctx context.Context, id, ownerID, state string) (bool, error)
+	SetPostTags(ctx context.Context, id, ownerID string, tags []string) (bool, error)
+	GetPostsByTag(ctx context.Context, tag, cursor string, limit int) ([]*model.Post, string, error)
+	ListPopularTags(ctx context.Context, limit int) ([]*model.TagSummary, error)
+	FollowTag(ctx context.Context, userID, tag string) error
+	UnfollowTag(ctx context.Context, userID, tag string) error
+	IsFollowingTag(ctx context.Context, userID, tag string) (bool, error)
+	ListFollowedTags(ctx context.Context, userID string) ([]string, error)
 	GetNotifications(ctx context.Context, userID string, unread bool, cursor, sinceID int64, limit int) ([]*model.Notification, string, error)
 	CountUnreadNotifications(ctx context.Context, userID string) (int, error)
 	ReadNotifications(ctx context.Context, userID string, ids []int64) (int64, error)
@@ -54,6 +63,7 @@ type Repository interface {
 
 	// Search
 	SearchPosts(ctx context.Context, query string, cursor string, limit int) ([]*model.Post, string, error)
+	SearchPostsByTag(ctx context.Context, query, tag, cursor string, limit int) ([]*model.Post, string, error)
 
 	// Outbox
 	ClaimOutboxEvents(ctx context.Context, batchSize int) ([]*model.OutboxEvent, error)

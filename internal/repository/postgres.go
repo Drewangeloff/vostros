@@ -221,69 +221,8 @@ func (r *PostgresRepo) GetUserStats(ctx context.Context, userID string) (*model.
 // --- Posts ---
 
 func (r *PostgresRepo) CreatePostWithOutbox(ctx context.Context, post *model.Post) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if post.Kind == "" {
-		post.Kind = "post"
-	}
-	var parentOwner, threadOwner string
-	if post.ParentID != "" {
-		// Lock the referenced posts until commit so deletion cannot race a reply.
-		err = tx.QueryRow(ctx, `SELECT user_id, COALESCE(thread_id, id) FROM tweets
-            WHERE id=$1 AND status='visible' FOR SHARE`, post.ParentID).Scan(&parentOwner, &post.ThreadID)
-		if err == pgx.ErrNoRows {
-			return ErrPostUnavailable
-		}
-		if err != nil {
-			return err
-		}
-		err = tx.QueryRow(ctx, `SELECT user_id FROM tweets WHERE id=$1 AND status='visible' FOR SHARE`, post.ThreadID).Scan(&threadOwner)
-		if err == pgx.ErrNoRows {
-			return ErrPostUnavailable
-		}
-		if err != nil {
-			return err
-		}
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO tweets
-        (id,user_id,content,status,created_at,kind,question_state,parent_id,thread_id)
-        VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),NULLIF($8,''),NULLIF($9,''))`,
-		post.ID, post.UserID, post.Content, post.Status, post.CreatedAt, post.Kind, post.QuestionState, post.ParentID, post.ThreadID)
-	if err != nil {
-		return err
-	}
-
-	// Replies live in their conversation; top-level posts still fan out to followers.
-	if post.ParentID == "" {
-		payload, _ := json.Marshal(map[string]string{"tweet_id": post.ID, "user_id": post.UserID, "created_at": post.CreatedAt.Format(time.RFC3339Nano)})
-		if _, err = tx.Exec(ctx, `INSERT INTO outbox (event_type,payload) VALUES ('tweet_created',$1)`, payload); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec(ctx, `UPDATE user_stats SET tweet_count=tweet_count+1 WHERE user_id=$1`, post.UserID); err != nil {
-		return err
-	}
-
-	// One notification per recipient/post, even if the recipient is also mentioned.
-	for _, recipient := range []string{parentOwner, threadOwner} {
-		if recipient != "" && recipient != post.UserID {
-			if _, err = tx.Exec(ctx, `INSERT INTO notifications (user_id,post_id,kind) VALUES ($1,$2,'reply') ON CONFLICT DO NOTHING`, recipient, post.ID); err != nil {
-				return err
-			}
-		}
-	}
-	names := MentionUsernames(post.Content)
-	if len(names) > 0 {
-		_, err = tx.Exec(ctx, `INSERT INTO notifications (user_id,post_id,kind)
-            SELECT id,$1,'mention' FROM users WHERE username=ANY($2) AND id<>$3 ON CONFLICT DO NOTHING`, post.ID, names, post.UserID)
-		if err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
+	_, _, err := r.CreatePostIdempotent(ctx, post, "", "")
+	return err
 }
 
 func (r *PostgresRepo) GetPostByID(ctx context.Context, id string) (*model.Post, error) {
@@ -368,7 +307,11 @@ func (r *PostgresRepo) GetHomeTimeline(ctx context.Context, userID string, curso
 	query := `
 		SELECT ` + postColumns + `
 		FROM tweets t JOIN users u ON t.user_id = u.id
-        WHERE (t.user_id=$1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=t.user_id))
+        WHERE (
+            t.user_id=$1
+            OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=t.user_id)
+            OR EXISTS (SELECT 1 FROM post_tags pt JOIN tag_follows tf ON tf.tag=pt.tag WHERE pt.post_id=t.id AND tf.user_id=$1)
+        )
         AND t.status = 'visible' AND t.parent_id IS NULL
 	`
 	args := []any{userID}

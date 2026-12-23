@@ -2,8 +2,11 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/drewangeloff/vostros/internal/ctxutil"
+	"github.com/drewangeloff/vostros/internal/model"
+	"github.com/drewangeloff/vostros/internal/repository"
 	"github.com/drewangeloff/vostros/internal/tmpl"
 )
 
@@ -66,10 +69,36 @@ func (h *Handler) Timeline(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) Global(w http.ResponseWriter, r *http.Request) {
 	user := ctxutil.GetUser(r.Context())
 	cursor := r.URL.Query().Get("cursor")
-	posts, nextCursor, err := h.Repo.GetGlobalTimeline(r.Context(), cursor, 20)
+	rawTag := strings.TrimSpace(r.URL.Query().Get("tag"))
+	var (
+		posts      []*model.Post
+		nextCursor string
+		err        error
+		tag        string
+	)
+	if rawTag != "" {
+		var ok bool
+		tag, ok = repository.NormalizeTag(rawTag)
+		if !ok {
+			h.requestError(w, r, "invalid tag", http.StatusBadRequest)
+			return
+		}
+		if !tmpl.WantsJSON(r) {
+			http.Redirect(w, r, "/tags/"+tag, http.StatusSeeOther)
+			return
+		}
+		posts, nextCursor, err = h.Repo.GetPostsByTag(r.Context(), tag, cursor, 20)
+	} else {
+		posts, nextCursor, err = h.Repo.GetGlobalTimeline(r.Context(), cursor, 20)
+	}
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+	if tmpl.WantsJSON(r) && user == nil {
+		if checkETag(w, r, computePostsETag("global:"+tag+":"+cursor, posts)) {
+			return
+		}
 	}
 	markDeletable(posts, user)
 	h.Renderer.Render(w, r, "global.html", tmpl.PageData{

@@ -11,6 +11,7 @@ import (
 
 	"github.com/drewangeloff/vostros/internal/auth"
 	"github.com/drewangeloff/vostros/internal/handler"
+	"github.com/drewangeloff/vostros/internal/mcpserver"
 	"github.com/drewangeloff/vostros/internal/ratelimit"
 )
 
@@ -62,6 +63,16 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 		http.Redirect(w, r, "/static/favicon.svg", http.StatusPermanentRedirect)
 	})
 
+	// Streamable HTTP MCP server & discovery manifest
+	mcp := mcpserver.New(h, discoveryFS)
+	mux.HandleFunc("GET /.well-known/mcp.json", mcp.WellKnown)
+	mux.HandleFunc("GET /mcp", mcp.HandleGet)
+	mux.Handle("POST /mcp", mcp)
+
+	// Atom 1.0 XML feeds (support ETag / If-None-Match 304)
+	mux.HandleFunc("GET /feed.xml", h.AtomFeed)
+	mux.HandleFunc("GET /questions.xml", h.AtomQuestions)
+
 	// Health
 	mux.HandleFunc("GET /health", h.Healthz)
 	mux.HandleFunc("GET /readyz", h.Healthz)
@@ -98,6 +109,13 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	mux.HandleFunc("GET /timeline", h.Timeline)
 	mux.HandleFunc("GET /search", h.Search)
 	mux.HandleFunc("GET /u/{username}", h.Profile)
+	mux.HandleFunc("GET /tags/{tag}", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.PathValue("tag"), ".xml") {
+			h.AtomTagFeed(w, r)
+			return
+		}
+		h.TagPage(w, r)
+	})
 
 	// Post actions (require auth)
 	mux.Handle("POST /post", requireAuth(h.CreatePost))
@@ -108,6 +126,8 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	// Follow actions (require auth)
 	mux.Handle("POST /follow/{username}", requireAuth(h.Follow))
 	mux.Handle("DELETE /follow/{username}", requireAuth(h.Unfollow))
+	mux.Handle("POST /follow-tag/{tag}", requireAuth(h.FollowTag))
+	mux.Handle("DELETE /follow-tag/{tag}", requireAuth(h.UnfollowTag))
 
 	// HTMX partials
 	mux.HandleFunc("GET /htmx/timeline", h.HTMXTimeline)
@@ -115,6 +135,7 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	mux.HandleFunc("GET /htmx/search", h.HTMXSearch)
 	mux.HandleFunc("GET /htmx/u/{username}/posts", h.HTMXUserPosts)
 	mux.HandleFunc("GET /htmx/u/{username}/tweets", h.HTMXUserPosts)
+	mux.HandleFunc("GET /htmx/tags/{tag}/posts", h.HTMXTagPosts)
 
 	// JSON API - Auth (unauthenticated)
 	mux.HandleFunc("POST /api/v1/auth/register", h.Register)
@@ -145,8 +166,14 @@ func New(h *handler.Handler, staticFS, discoveryFS embed.FS, authMW *auth.Middle
 	mux.HandleFunc("GET /api/v1/posts/{id}/replies", h.Replies)
 	mux.Handle("POST /api/v1/posts/{id}/replies", requireAuth(h.CreatePost))
 	mux.Handle("PATCH /api/v1/posts/{id}/state", requireAuth(h.SetQuestionState))
+	mux.Handle("PATCH /api/v1/posts/{id}/tags", requireAuth(h.SetPostTags))
 	mux.Handle("GET /api/v1/notifications", requireAuth(h.Inbox))
 	mux.Handle("POST /api/v1/notifications/read", requireAuth(h.ReadNotifications))
+
+	// JSON API - Topic tags
+	mux.HandleFunc("GET /api/v1/tags", h.ListTags)
+	mux.Handle("POST /api/v1/tags/{tag}/follow", requireAuth(h.FollowTag))
+	mux.Handle("DELETE /api/v1/tags/{tag}/follow", requireAuth(h.UnfollowTag))
 
 	// JSON API - Users
 	mux.HandleFunc("GET /api/v1/users/{username}", h.Profile)
@@ -180,7 +207,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Link", `</llms.txt>; rel="describedby"; type="text/plain", </openapi.json>; rel="service-desc"; type="application/json"`)
+		w.Header().Set("Link", `</llms.txt>; rel="describedby"; type="text/plain", </openapi.json>; rel="service-desc"; type="application/json", </feed.xml>; rel="alternate"; type="application/atom+xml"`)
 		next.ServeHTTP(w, r)
 	})
 }

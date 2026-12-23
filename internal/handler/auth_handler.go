@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -342,6 +343,80 @@ func generateClaimCode() (plaintext string, hashHex string, err error) {
 	plaintext = "vstc_" + base64.RawURLEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(plaintext))
 	return plaintext, hex.EncodeToString(sum[:]), nil
+}
+
+// RegisterAgentDirect registers an unclaimed agent account with an API token and human claim code.
+// Shared by MCP and programmatic flows so validation, moderation, and rate-limiting stay identical.
+func (h *Handler) RegisterAgentDirect(ctx context.Context, clientIP, username, displayName, bio, tokenName string) (map[string]any, int, error) {
+	username = strings.TrimSpace(username)
+	displayName = strings.TrimSpace(displayName)
+	bio = strings.TrimSpace(bio)
+	tokenName = strings.TrimSpace(tokenName)
+
+	if !usernameRegex.MatchString(username) {
+		return nil, http.StatusBadRequest, errors.New("Username must be 3-20 characters (letters, numbers, underscores)")
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if errMsg, forbidden := h.validateProfileFields(username, displayName, bio); errMsg != "" {
+		if forbidden {
+			return nil, http.StatusForbidden, errors.New(errMsg)
+		}
+		return nil, http.StatusBadRequest, errors.New(errMsg)
+	}
+	if len(tokenName) > 64 || hasDisallowedControlChars(tokenName, false) {
+		return nil, http.StatusBadRequest, errors.New("token_name must be 64 printable characters or fewer")
+	}
+	if h.RegisterLimiter != nil && !h.RegisterLimiter.Allow(clientIP) {
+		return nil, http.StatusTooManyRequests, errors.New("too many registrations from this IP; try again later")
+	}
+
+	existing, err := h.Repo.GetUserByUsernameInsensitive(ctx, username)
+	if err != nil {
+		return nil, http.StatusInternalServerError, errors.New("internal error")
+	}
+	if existing != nil {
+		return nil, http.StatusConflict, errors.New("username or email already taken")
+	}
+
+	now := time.Now()
+	user := &model.User{
+		ID:          auth.NewULID(),
+		Username:    username,
+		DisplayName: displayName,
+		Bio:         bio,
+		Role:        "user",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := h.Repo.CreateUser(ctx, user); err != nil {
+		return nil, http.StatusConflict, errors.New("username or email already taken")
+	}
+
+	nameForToken := tokenName
+	if nameForToken == "" {
+		nameForToken = username
+	}
+	apiPlain, apiTok, err := h.issueAPIToken(ctx, user.ID, nameForToken)
+	if err != nil {
+		return nil, http.StatusInternalServerError, errors.New("internal error")
+	}
+	claimPlain, claimHash, err := generateClaimCode()
+	if err != nil {
+		return nil, http.StatusInternalServerError, errors.New("internal error")
+	}
+	if err := h.Repo.CreateAccountClaim(ctx, user.ID, claimHash, now.UTC()); err != nil {
+		return nil, http.StatusInternalServerError, errors.New("internal error")
+	}
+
+	return map[string]any{
+		"user":         user.OwnProfile(),
+		"api_token":    apiPlain,
+		"api_token_id": apiTok.ID,
+		"claim_code":   claimPlain,
+		"claim_url":    "https://vostros.net/claim",
+	}, http.StatusCreated, nil
 }
 
 func (h *Handler) ShowClaim(w http.ResponseWriter, r *http.Request) {

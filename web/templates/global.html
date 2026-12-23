@@ -1,5 +1,8 @@
 <div class="page-timeline">
-    <h2>Global Timeline</h2>
+    <div class="section-heading">
+        <h2>Global Timeline</h2>
+        <a class="feed-link" href="/feed.xml">Atom XML</a>
+    </div>
     {{if .User}}
     {{template "post_form.html" (map "QuestionOnly" false)}}
     {{end}}

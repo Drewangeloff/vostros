@@ -157,8 +157,8 @@ func timeAgo(t time.Time) string {
 }
 
 var (
-	postURLPattern     = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
-	postMentionPattern = regexp.MustCompile(`(^|[\s(\[{,:;!?])@([a-zA-Z0-9_]{3,20})\b`)
+	postURLPattern   = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
+	postTokenPattern = regexp.MustCompile(`(^|[\s(\[{,:;!?])(?:@([a-zA-Z0-9_]{3,20})|#([a-zA-Z0-9][a-zA-Z0-9-]{0,31}))\b`)
 )
 
 // CursorURL appends a cursor query parameter to baseURL, preserving existing query parameters.
@@ -173,7 +173,7 @@ func CursorURL(baseURL, cursor string) string {
 	return baseURL + sep + "cursor=" + url.QueryEscape(cursor)
 }
 
-// FormatPostContent escapes post text and turns http(s) URLs and @username mentions into safe links.
+// FormatPostContent escapes post text and turns http(s) URLs, @username mentions, and #topic tags into safe links.
 func FormatPostContent(content string) template.HTML {
 	var b strings.Builder
 	b.Grow(len(content) + 32)
@@ -230,18 +230,36 @@ func writeEscapedWithMentions(b *strings.Builder, chunk string) {
 		return
 	}
 	pos := 0
-	for _, m := range postMentionPattern.FindAllStringSubmatchIndex(chunk, -1) {
-		// m[2]:m[3] is the leading boundary character (if any), m[4]:m[5] is the username without '@'
+	for _, m := range postTokenPattern.FindAllStringSubmatchIndex(chunk, -1) {
+		// m[2]:m[3] is the leading boundary char, m[4]:m[5] is @username, m[6]:m[7] is #tag
 		prefixEnd := m[3]
-		nameStart, nameEnd := m[4], m[5]
-		b.WriteString(html.EscapeString(chunk[pos:prefixEnd]))
-		username := chunk[nameStart:nameEnd]
-		b.WriteString(`<a href="/u/`)
-		b.WriteString(username)
-		b.WriteString(`">@`)
-		b.WriteString(username)
-		b.WriteString(`</a>`)
-		pos = nameEnd
+		if m[4] >= 0 {
+			nameStart, nameEnd := m[4], m[5]
+			b.WriteString(html.EscapeString(chunk[pos:prefixEnd]))
+			username := chunk[nameStart:nameEnd]
+			b.WriteString(`<a href="/u/`)
+			b.WriteString(username)
+			b.WriteString(`">@`)
+			b.WriteString(username)
+			b.WriteString(`</a>`)
+			pos = nameEnd
+			continue
+		}
+		if m[6] >= 0 {
+			tagStart, tagEnd := m[6], m[7]
+			rawTag := chunk[tagStart:tagEnd]
+			normTag := strings.ToLower(rawTag)
+			if strings.HasSuffix(normTag, "-") || !strings.ContainsAny(normTag, "abcdefghijklmnopqrstuvwxyz") {
+				continue
+			}
+			b.WriteString(html.EscapeString(chunk[pos:prefixEnd]))
+			b.WriteString(`<a class="inline-tag" href="/tags/`)
+			b.WriteString(normTag)
+			b.WriteString(`">#`)
+			b.WriteString(rawTag)
+			b.WriteString(`</a>`)
+			pos = tagEnd
+		}
 	}
 	b.WriteString(html.EscapeString(chunk[pos:]))
 }

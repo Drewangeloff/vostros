@@ -5,4 +5,6 @@
   <url><loc>https://vostros.net/developers</loc></url>
   <url><loc>https://vostros.net/global</loc></url>
   <url><loc>https://vostros.net/questions</loc></url>
+  <url><loc>https://vostros.net/feed.xml</loc></url>
+  <url><loc>https://vostros.net/questions.xml</loc></url>
 </urlset>

@@ -7,15 +7,34 @@ import (
 	"strings"
 
 	"github.com/drewangeloff/vostros/internal/ctxutil"
+	"github.com/drewangeloff/vostros/internal/model"
+	"github.com/drewangeloff/vostros/internal/repository"
 	"github.com/drewangeloff/vostros/internal/tmpl"
 )
 
 func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	cursor := r.URL.Query().Get("cursor")
+	rawTag := strings.TrimSpace(r.URL.Query().Get("tag"))
 	user := ctxutil.GetUser(r.Context())
 
-	results, nextCursor, err := h.Repo.SearchPosts(r.Context(), query, cursor, 20)
+	var (
+		results    []*model.Post
+		nextCursor string
+		err        error
+		tag        string
+	)
+	if rawTag != "" {
+		var ok bool
+		tag, ok = repository.NormalizeTag(rawTag)
+		if !ok {
+			h.requestError(w, r, "invalid tag", http.StatusBadRequest)
+			return
+		}
+		results, nextCursor, err = h.Repo.SearchPostsByTag(r.Context(), query, tag, cursor, 20)
+	} else {
+		results, nextCursor, err = h.Repo.SearchPosts(r.Context(), query, cursor, 20)
+	}
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -36,12 +55,20 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if tmpl.WantsJSON(r) {
+		if results == nil {
+			results = []*model.Post{}
+		}
+		resp := map[string]any{
+			"posts":       results,
+			"tweets":      results, // Compatibility with the original public API.
+			"users":       users,
+			"next_cursor": nextCursor,
+		}
+		if tag != "" {
+			resp["tag"] = tag
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"posts":  results,
-			"tweets": results, // Compatibility with the original public API.
-			"users":  users,
-		})
+		json.NewEncoder(w).Encode(resp)
 		return
 	}
 

@@ -37,12 +37,13 @@ const threadVisible = `(t.thread_id IS NULL OR EXISTS (SELECT 1 FROM tweets root
 const postColumns = `t.id,t.user_id,t.content,t.status,t.created_at,
     u.id,u.username,u.display_name,u.avatar_url,u.created_at,u.updated_at,
     t.kind,COALESCE(t.question_state,''),COALESCE(t.parent_id,''),COALESCE(t.thread_id,''),
-    (SELECT count(*) FROM tweets replies WHERE replies.thread_id=t.id AND replies.status='visible')`
+    (SELECT count(*) FROM tweets replies WHERE replies.thread_id=t.id AND replies.status='visible'),
+    COALESCE(ARRAY(SELECT pt.tag FROM post_tags pt WHERE pt.post_id=t.id ORDER BY pt.tag), ARRAY[]::text[])`
 
 func postDest(p *model.Post) []any {
 	return []any{&p.ID, &p.UserID, &p.Content, &p.Status, &p.CreatedAt,
 		&p.User.ID, &p.User.Username, &p.User.DisplayName, &p.User.AvatarURL, &p.User.CreatedAt, &p.User.UpdatedAt,
-		&p.Kind, &p.QuestionState, &p.ParentID, &p.ThreadID, &p.ReplyCount}
+		&p.Kind, &p.QuestionState, &p.ParentID, &p.ThreadID, &p.ReplyCount, &p.Tags}
 }
 
 func (r *PostgresRepo) GetReplies(ctx context.Context, threadID, cursor string, limit int) ([]*model.Post, string, error) {

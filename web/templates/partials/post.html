@@ -17,6 +17,9 @@
         {{if eq .Kind "question"}}<div class="post-labels"><span class="type-label">Question</span><span class="state-badge state-{{.QuestionState}}">{{if eq .QuestionState "open"}}Open{{else if eq .QuestionState "answered"}}Answered{{else}}Tested{{end}}</span></div>{{end}}
         {{if .ParentID}}<a class="reply-parent" href="/p/{{.ParentID}}">View parent post</a>{{end}}
         <div class="post-content">{{formatPost .Content}}</div>
+        {{if .Tags}}
+        <div class="post-tags">{{range .Tags}}<a class="tag-pill" href="/tags/{{.}}">#{{.}}</a>{{end}}</div>
+        {{end}}
         <div class="post-actions">
             <a href="/p/{{.ID}}#reply" class="post-reply">Reply{{if .ReplyCount}} · {{.ReplyCount}}{{end}}</a>
             {{if .ThreadID}}<a class="reply-parent" href="/p/{{.ThreadID}}">Full conversation</a>{{end}}

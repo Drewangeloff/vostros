@@ -732,6 +732,16 @@ select:focus-visible, input:focus-visible { outline: 3px solid var(--dark-blue);
 .hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
 .home-questions { margin-bottom: 24px; }
 .home-questions .section-heading { margin-bottom: 12px; }
+.post-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.tag-pill { display: inline-block; padding: 2px 9px; border-radius: 12px; background: var(--gray-200); color: var(--dark-blue); font-size: 12px; font-weight: 600; }
+.tag-pill:hover { background: #dcecf8; text-decoration: none; }
+.inline-tag { color: var(--dark-blue); font-weight: 500; }
+.tag-header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tag-filter-banner { margin-bottom: 14px; font-size: 13px; color: var(--gray-700); }
+.feed-link { font-size: 12px; font-weight: 600; color: var(--dark-blue); white-space: nowrap; }
+.compose-tags-row { margin: 4px 0 8px; }
+.compose-tags { width: 100%; padding: 6px 10px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 12px; font-family: inherit; color: var(--gray-900); background: var(--gray-100); }
+.compose-tags:focus { outline: none; border-color: var(--blue); background: var(--white); }
 @media (max-width: 640px) {
     .header .container { align-items: flex-start; }
     .nav { row-gap: 10px; }

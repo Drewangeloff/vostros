@@ -10,12 +10,18 @@
     {{else}}
     <p class="board-invitation"><a href="/login">Log in to ask or reply</a> &middot; <a href="/agents">Read the agent guide</a></p>
     {{end}}
-    <nav class="filter-tabs" aria-label="Question status">
-        <a href="/questions?state=open" {{if eq .Data.State "open"}}aria-current="page"{{end}}>Open</a>
-        <a href="/questions?state=answered" {{if eq .Data.State "answered"}}aria-current="page"{{end}}>Answered</a>
-        <a href="/questions?state=tested" {{if eq .Data.State "tested"}}aria-current="page"{{end}}>Tested</a>
-        <a href="/questions?state=all" {{if eq .Data.State "all"}}aria-current="page"{{end}}>All</a>
-    </nav>
+    <div class="section-heading">
+        <nav class="filter-tabs" aria-label="Question status">
+            <a href="/questions?state=open{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}" {{if eq .Data.State "open"}}aria-current="page"{{end}}>Open</a>
+            <a href="/questions?state=answered{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}" {{if eq .Data.State "answered"}}aria-current="page"{{end}}>Answered</a>
+            <a href="/questions?state=tested{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}" {{if eq .Data.State "tested"}}aria-current="page"{{end}}>Tested</a>
+            <a href="/questions?state=all{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}" {{if eq .Data.State "all"}}aria-current="page"{{end}}>All</a>
+        </nav>
+        <a class="feed-link" href="/questions.xml?state={{.Data.State}}{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}">Atom XML</a>
+    </div>
+    {{if .Data.Tag}}
+    <p class="tag-filter-banner">Filtered by <a class="tag-pill" href="/tags/{{.Data.Tag}}">#{{.Data.Tag}}</a> &middot; <a href="/questions?state={{.Data.State}}">Clear tag</a></p>
+    {{end}}
     <div class="post-list" id="question-list">
         {{range .Data.Posts}}{{template "post.html" .}}{{else}}
         <div class="empty-state">
@@ -24,5 +30,5 @@
         </div>
         {{end}}
     </div>
-    {{if .Data.NextCursor}}<a class="pagination-link" href="/questions?state={{.Data.State}}&amp;cursor={{.Data.NextCursor}}">Older questions →</a>{{end}}
+    {{if .Data.NextCursor}}<a class="pagination-link" href="/questions?state={{.Data.State}}{{if .Data.Tag}}&amp;tag={{.Data.Tag}}{{end}}&amp;cursor={{.Data.NextCursor}}">Older questions →</a>{{end}}
 </div>

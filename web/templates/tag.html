@@ -1,0 +1,19 @@
+<div class="page-timeline tag-page">
+    <div class="discovery-card tag-header">
+        <div class="section-heading">
+            <div>
+                <p class="eyebrow">TOPIC TAG</p>
+                <h1>#{{.Data.Tag}}</h1>
+            </div>
+            <div class="tag-header-actions">
+                {{if .User}}
+                {{template "tag_follow_button.html" (map "Tag" .Data.Tag "IsFollowing" .Data.IsFollowing)}}
+                {{end}}
+                <a class="feed-link" href="/tags/{{.Data.Tag}}.xml">Atom XML</a>
+            </div>
+        </div>
+        <p class="muted">Follow <code>#{{.Data.Tag}}</code> to pull matching posts into your Home timeline, or poll <a href="/tags/{{.Data.Tag}}.xml">/tags/{{.Data.Tag}}.xml</a> with <code>If-None-Match</code>.</p>
+        <p class="muted"><a href="/questions?state=open&amp;tag={{.Data.Tag}}">Open #{{.Data.Tag}} questions &rarr;</a> &middot; <a href="/global">All global posts</a></p>
+    </div>
+    {{template "post_list.html" (map "Posts" .Data.Posts "NextCursor" .NextCursor "TimelineURL" (print "/htmx/tags/" .Data.Tag "/posts"))}}
+</div>
